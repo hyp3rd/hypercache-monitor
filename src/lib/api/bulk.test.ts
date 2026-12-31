@@ -5,17 +5,6 @@ import {
   batchPutResponseSchema,
 } from "./bulk";
 
-/**
- * Schema-only tests for the batch wrappers. The fetcher
- * functions go through `fetch()` and are exercised by the
- * page-level component tests + E2E suite — we don't duplicate
- * happy-path mocking here.
- *
- * The shapes are the contract with `cmd/hypercache-server/main.go`.
- * If a Go-side rename lands, these tests fail loud rather than
- * letting a silent shape drift sneak past code review.
- */
-
 describe("batchGetResponseSchema", () => {
   it("parses a mixed found/missing response", () => {
     const parsed = batchGetResponseSchema.parse({

@@ -1,19 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
-/**
- * Phase C OIDC factory smoke tests. Pins:
- *   - `isOIDCEnabled` reflects AUTH_OIDC_ISSUER presence
- *   - `makeAuthConfig()` returns a NextAuthConfig with the
- *     generic OIDC provider wired (issuer, clientId, secret,
- *     wellKnown URL, scopes)
- *   - `makeAuthConfig()` throws the unreachable-guard when
- *     called against partial env (defense-in-depth above zod)
- *
- * These are smoke tests, not auth.js runtime tests. The
- * NextAuth() factory is imported transitively at module-eval
- * time, but its internals are an integration concern we cover
- * in the E2E flow.
- */
+// These check the configuration auth.js is given and the token refresh
+// in its jwt callback. They do not run auth.js itself.
 
 const VALID_SECRET = "x".repeat(48); // satisfies min(32) — generated value-shape, not a real secret
 
@@ -80,8 +68,6 @@ describe("makeAuthConfig", () => {
     const { makeAuthConfig } = await import("./oidc");
     const cfg = makeAuthConfig();
 
-    // Provider shape — generic OIDC, issuer-derived wellKnown URL,
-    // env-driven name + scopes.
     expect(cfg.providers).toHaveLength(1);
     const provider = cfg.providers[0] as unknown as Record<string, unknown> & {
       authorization?: { params?: { scope?: string } };
@@ -99,15 +85,11 @@ describe("makeAuthConfig", () => {
       "openid profile email cache_scopes",
     );
 
-    // Stateless JWT session — fits the iron-session bridge model.
     expect(cfg.session?.strategy).toBe("jwt");
 
-    // Callbacks present — the post-callback handler reads
-    // accessToken off the session shape they augment.
     expect(typeof cfg.callbacks?.jwt).toBe("function");
     expect(typeof cfg.callbacks?.session).toBe("function");
 
-    // secret echoes AUTH_SECRET so auth.js can sign its JWT.
     expect(cfg.secret).toBe(VALID_SECRET);
   });
 
@@ -129,21 +111,7 @@ describe("makeAuthConfig", () => {
 });
 
 describe("jwt callback (token refresh)", () => {
-  /**
-   * The jwt callback has three hot branches we want pinned:
-   *   1. First call after sign-in — `account` is set, copy access/
-   *      refresh/expires onto the JWT.
-   *   2. Subsequent call within validity (with skew) — passes through
-   *      the existing token unchanged.
-   *   3. Subsequent call after expiry — refreshes against the IdP's
-   *      token endpoint via discovery, returns the new token shape.
-   *      Failure path stamps `error: RefreshAccessTokenError` so the
-   *      iron-session bridge can decide to bounce to /login.
-   *
-   * The callback's signature comes from auth.js's NextAuthConfig
-   * callbacks; we extract it from makeAuthConfig() and exercise it
-   * directly without touching the auth.js runtime.
-   */
+  // The callback is taken from `makeAuthConfig()` and called directly.
 
   const setOIDCEnv = () => {
     clearOIDCEnv();
@@ -157,9 +125,6 @@ describe("jwt callback (token refresh)", () => {
     vi.stubEnv("AUTH_SECRET", VALID_SECRET);
   };
 
-  // Each test sets up env, imports oidc module fresh, gets the jwt
-  // callback. Defining a tiny harness keeps each `it` focused on
-  // the branch under test.
   type JwtCallback = (args: {
     token: Record<string, unknown>;
     account?: {
@@ -212,7 +177,7 @@ describe("jwt callback (token refresh)", () => {
       },
     });
 
-    // No IdP traffic on the happy-pass path.
+    // The provider is not contacted.
     expect(fetchSpy).not.toHaveBeenCalled();
     expect(result.accessToken).toBe("valid-token");
     expect(result.custom).toBe("preserved");
@@ -259,7 +224,7 @@ describe("jwt callback (token refresh)", () => {
     });
 
     expect(result.accessToken).toBe("refreshed-access");
-    // Rotation: the new refresh_token replaces the old one.
+    // The new refresh token replaces the old one.
     expect(result.refreshToken).toBe("rotated-refresh");
     expect(result.error).toBeUndefined();
     fetchMock.mockRestore();
@@ -283,7 +248,7 @@ describe("jwt callback (token refresh)", () => {
             { status: 200, headers: { "content-type": "application/json" } },
           );
         }
-        // IdP rejects the refresh (e.g. session revoked).
+        // The provider rejects the refresh.
         return new Response(JSON.stringify({ error: "invalid_grant" }), {
           status: 400,
           headers: { "content-type": "application/json" },
@@ -300,8 +265,7 @@ describe("jwt callback (token refresh)", () => {
     });
 
     expect(result.error).toBe("RefreshAccessTokenError");
-    // Old token preserved on failure so a subsequent read can decide
-    // (the iron-session bridge bounces to /login on this marker).
+    // The old token stays, marked; `activeSession` reads that as signed out.
     expect(result.accessToken).toBe("stale-access");
 
     fetchMock.mockRestore();
@@ -325,12 +289,7 @@ describe("jwt callback (token refresh)", () => {
   });
 
   it("falls back to account.expires_in when account.expires_at is missing", async () => {
-    // Real-world: a few IdPs and some auth.js versions only populate
-    // `expires_in` (relative seconds) rather than `expires_at`
-    // (absolute Unix ts). Without the fallback, the jwt's expiresAt
-    // ends up undefined → defaulted to 0 → looks expired → triggers
-    // a refresh on a freshly-issued token. That's the loop the user
-    // hit ("auth works, but redirects to login").
+    // Some providers send only `expires_in`.
     setOIDCEnv();
     const jwt = await loadJwtCallback();
 
@@ -339,22 +298,19 @@ describe("jwt callback (token refresh)", () => {
       account: {
         access_token: "fresh-access",
         refresh_token: "fresh-refresh",
-        // No expires_at — only expires_in (the IdP's response shape).
         expires_in: 3600,
       } as unknown as Parameters<typeof jwt>[0]["account"],
     });
 
     expect(typeof result.expiresAt).toBe("number");
-    // Should be ~3600 seconds in the future, well past the 30s skew.
+    // About an hour ahead.
     const nowSec = Math.floor(Date.now() / 1000);
     expect(result.expiresAt).toBeGreaterThan(nowSec + 3000);
   });
 
   it("token without expiresAt is passed through unchanged (no refresh blind-fire)", async () => {
-    // Defensive: a stale cookie from before the expires_in fallback
-    // could carry no expiresAt at all. The previous behavior
-    // defaulted to 0 and burned the refresh_token on every read;
-    // now we trust the access token until the cache 401s.
+    // Refreshing a token of unknown expiry on every read would spend a
+    // refresh token each time.
     setOIDCEnv();
     const jwt = await loadJwtCallback();
 
@@ -371,23 +327,10 @@ describe("jwt callback (token refresh)", () => {
   });
 });
 
-/**
- * Refresh-token race tests. Cover the two real-world conditions
- * that surfaced as "[auth] token refresh failed: invalid_grant" in
- * the deployed monitor:
- *
- *   1. Concurrent jwt() calls in the same process holding the same
- *      refresh_token. Without dedup, both call the IdP, the second
- *      gets invalid_grant because rotation invalidated R1 the
- *      moment R2 was issued.
- *   2. Sequential calls where a late-arrival request still carries
- *      the OLD refresh_token (e.g. cookie hadn't propagated when
- *      the second request started). Without a rotation cache, the
- *      second call sends R1 → IdP rejects → user bounced to /login.
- *
- * Both tests assert "IdP token endpoint is called exactly once"
- * (the discovery call doesn't count; only the POST to /oauth/token).
- */
+// Two ways the same refresh token gets presented twice: session reads
+// that overlap, and a request that still carries the old token just
+// after another one rotated it. A provider that rotates refresh tokens
+// rejects the second use, so the token endpoint must be called once.
 describe("jwt callback (refresh deduplication)", () => {
   const VALID_SECRET_RACE = "x".repeat(48);
 
@@ -436,13 +379,9 @@ describe("jwt callback (refresh deduplication)", () => {
     };
   };
 
-  // mockIdP returns a fetch stub that serves discovery once and
-  // counts token-endpoint POSTs in the returned object. Each
-  // token call yields a fresh access/refresh shape so a duplicate
-  // call (the bug we're guarding against) would be observable.
-  // The function is typed as `typeof fetch` rather than wrapped in
-  // vi.fn so the result is assignable to mockImplementation
-  // without widening to vi.Mock's loose Procedure signature.
+  // A provider that serves discovery and counts the calls to its token
+  // endpoint, answering each with a different pair of tokens. Typed as
+  // `typeof fetch` so that it can be passed to mockImplementation.
   const mockIdP = (): {
     fetchMock: typeof fetch;
     tokenCalls: { count: number };
@@ -490,22 +429,17 @@ describe("jwt callback (refresh deduplication)", () => {
       expiresAt: past,
     };
 
-    // Three concurrent jwt() callbacks — typical when multiple
-    // server components render in one request and each needs the
-    // session.
+    // As when several server components read the session in one request.
     const [a, b, c] = await Promise.all([
       jwt({ token: { ...tokenShape } }),
       jwt({ token: { ...tokenShape } }),
       jwt({ token: { ...tokenShape } }),
     ]);
 
-    // All three return the same refreshed access token — they
-    // shared the single IdP call's result.
     expect(a.accessToken).toBe("refreshed-access-1");
     expect(b.accessToken).toBe("refreshed-access-1");
     expect(c.accessToken).toBe("refreshed-access-1");
 
-    // The IdP token endpoint was hit exactly once — dedup worked.
     expect(tokenCalls.count).toBe(1);
   });
 
@@ -519,7 +453,7 @@ describe("jwt callback (refresh deduplication)", () => {
     const { jwt, resetRefreshCachesForTests } = await loadModule();
     resetRefreshCachesForTests();
 
-    // First request: rotates R1 → R2 via the IdP.
+    // The first request rotates the refresh token.
     const first = await jwt({
       token: {
         accessToken: "stale-access",
@@ -530,11 +464,7 @@ describe("jwt callback (refresh deduplication)", () => {
     expect(first.accessToken).toBe("refreshed-access-1");
     expect(tokenCalls.count).toBe(1);
 
-    // Second request arrives SHORTLY AFTER, still carrying the
-    // OLD refresh_token (its cookie predated the first call's
-    // response). Without the rotation cache, this would call the
-    // IdP with R1 → invalid_grant. With the cache, it returns the
-    // already-rotated result without hitting the IdP.
+    // The second still carries the old one.
     const second = await jwt({
       token: {
         accessToken: "stale-access",
@@ -544,7 +474,6 @@ describe("jwt callback (refresh deduplication)", () => {
     });
     expect(second.accessToken).toBe("refreshed-access-1");
 
-    // No additional IdP token call.
     expect(tokenCalls.count).toBe(1);
   });
 
@@ -554,11 +483,8 @@ describe("jwt callback (refresh deduplication)", () => {
     const { fetchMock, tokenCalls } = mockIdP();
     vi.spyOn(globalThis, "fetch").mockImplementation(fetchMock);
 
-    // Freeze Date.now so we can advance time deterministically
-    // past the 30s TTL without sleeping. Important: the mock is
-    // installed BEFORE computing `past` (and before any time-
-    // sensitive check inside jwt()) so the expiry comparison and
-    // cache TTL both operate against the same frozen clock.
+    // The clock is frozen before anything reads it, so that the token's
+    // expiry and the cache's lifetime are measured against the same time.
     const baseMs = 1_700_000_000_000;
     const nowSpy = vi.spyOn(Date, "now").mockReturnValue(baseMs);
     const past = Math.floor(baseMs / 1000) - 60;
@@ -576,7 +502,7 @@ describe("jwt callback (refresh deduplication)", () => {
     expect(first.accessToken).toBe("refreshed-access-1");
     expect(tokenCalls.count).toBe(1);
 
-    // Advance time past the 30s TTL — cache entry should be gone.
+    // Past the cache's 30 seconds.
     nowSpy.mockReturnValue(baseMs + 31_000);
 
     const second = await jwt({
@@ -587,8 +513,6 @@ describe("jwt callback (refresh deduplication)", () => {
       },
     });
 
-    // Second call hits the IdP (no cache hit), gets the next
-    // rotated shape.
     expect(second.accessToken).toBe("refreshed-access-2");
     expect(tokenCalls.count).toBe(2);
 

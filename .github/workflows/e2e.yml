@@ -1,15 +1,9 @@
 ---
 name: e2e
 
-# Playwright end-to-end suite. Separate from the main `ci`
-# workflow because (a) it pulls in a 100MB+ Chromium binary
-# and (b) browser tests are intrinsically slower — splitting
-# keeps the unit/lint/typecheck signal fast.
-#
-# The suite is hermetic: globalSetup spins up an in-process
-# `node:http` cache stub on fixed ports (see
-# `tests/e2e/fixtures/cache-stub.ts`); no Docker, no real
-# cache binary, no flake from cluster bring-up.
+# The Playwright end-to-end tests. They run against stand-ins for the cache
+# and the identity provider (tests/e2e/fixtures/), so they need neither
+# Docker nor a cache.
 
 on:
   pull_request:
@@ -43,18 +37,13 @@ jobs:
         run: npm ci
 
       - name: Install Playwright browsers
-        # `--with-deps` pulls Linux system packages Chromium
-        # needs (libgbm, libxcb-shm, …). On macOS / Windows
-        # runners this would be wrong, but ubuntu-latest is
-        # the only target here.
+        # --with-deps also installs the system libraries Chromium needs.
         run: npx playwright install --with-deps chromium
 
       - name: Run E2E
         run: make e2e
 
       - name: Upload Playwright report
-        # Even on green runs the report is useful for traces;
-        # only upload on failure to keep storage tight.
         if: failure()
         uses: actions/upload-artifact@v7
         with:

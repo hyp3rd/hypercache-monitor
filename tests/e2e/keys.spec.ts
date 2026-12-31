@@ -1,141 +1,322 @@
-import { expect, test } from "@playwright/test";
-import { STUB_VALID_TOKEN } from "./fixtures/cache-stub";
+import { expect, test, type Page } from "@playwright/test";
+import {
+  STUB_API_URL,
+  STUB_READ_TOKEN,
+  STUB_VALID_TOKEN,
+} from "./fixtures/cache-stub";
+import { signIn, stub } from "./helpers";
 
-/**
- * Single-Key Inspector E2E. Walks the full PUT → GET → DELETE
- * cycle through the proxy + auth shell. The cache stub is
- * stateful within a run, so the order matters: we PUT first,
- * then assert GET surfaces the value, then DELETE returns the
- * empty state.
- *
- * a11y / dark-theme axe coverage already runs in
- * `topology.spec.ts`; this spec focuses on functional flow,
- * not WCAG repeats.
- *
- * Toasts are intentionally NOT asserted — sonner auto-dismisses
- * on a timer, which makes the assertion racy in headless. We
- * pin persisted state instead (URL, rendered value, dialog
- * presence) since that's what the operator actually relies on.
- */
+// cspell:ignore Alimits
 
-async function login(page: import("@playwright/test").Page) {
-  await page.goto("/login");
-  await page.getByLabel("Token").fill(STUB_VALID_TOKEN);
-  await page.getByRole("button", { name: /^Sign in$/i }).click();
-  await expect(page).toHaveURL(/\/topology/, { timeout: 10_000 });
-}
+test.beforeEach(() => stub.reset());
 
-test.describe("single-key inspector", () => {
-  test("missing key shows the create-form fallback", async ({ page }) => {
-    await login(page);
-    await page.goto("/keys?k=does-not-exist-yet");
+const keyList = (page: Page) => page.getByRole("list", { name: "Keys" });
 
-    // The detail card surfaces a "Not found" description and a
-    // pre-filled form (initialBody="") for create.
-    await expect(page.getByText(/not found/i)).toBeVisible();
-    await expect(page.getByLabel(/value/i)).toBeVisible();
+test.describe("Keys screen", () => {
+  test("lists the keys without anything being typed", async ({ page }) => {
+    await stub.seed([
+      { key: "user:0001", value: "alice" },
+      { key: "user:0002", value: "bob" },
+      { key: "session:9f2c", value: "token" },
+    ]);
+    await signIn(page);
+    await page.getByRole("link", { name: "Keys" }).click();
+
+    await expect(page.getByText("3 keys")).toBeVisible();
+    await expect(keyList(page).getByRole("button")).toHaveText([
+      "session:9f2c",
+      "user:0001",
+      "user:0002",
+    ]);
   });
 
-  test("browser: seed → search → click row → inspect", async ({ page }) => {
-    await login(page);
+  test("says so when the cache is empty", async ({ page }) => {
+    await signIn(page);
+    await page.goto("/keys");
+    await expect(page.getByText("The cache is empty")).toBeVisible();
+  });
 
-    // 1. Seed two keys via the browser-context fetch. Using
-    //    page.evaluate (not page.request) ensures the iron-session
-    //    cookie travels with the request — page.request's separate
-    //    fetcher context does not share the same auth shell.
-    const prefix = `browse-${Date.now()}`;
-    const seedA = `${prefix}-a`;
-    const seedB = `${prefix}-b`;
-
-    // Land on a same-origin page first so window.fetch resolves
-    // /api/... against the right host.
+  test("filters by prefix and by pattern", async ({ page }) => {
+    await stub.seed([
+      { key: "user:0001", value: "a" },
+      { key: "user:0002", value: "b" },
+      { key: "session:9f2c", value: "c" },
+    ]);
+    await signIn(page);
     await page.goto("/keys");
 
-    const seedStatus = await page.evaluate(
-      async ({ url, body }) => {
-        const r = await fetch(url, {
-          method: "POST",
-          credentials: "same-origin",
-          headers: { "content-type": "application/json" },
-          body,
-        });
-        return r.status;
-      },
-      {
-        url: "/api/clusters/default/api/v1/cache/batch/put",
-        body: JSON.stringify({
-          items: [
-            { key: seedA, value: "alpha" },
-            { key: seedB, value: "beta" },
-          ],
-        }),
-      },
-    );
+    const filter = page.getByRole("textbox", { name: "Filter keys" });
+    await filter.fill("user:");
+    await expect(page.getByText("2 of the keys match")).toBeVisible();
+    await expect(keyList(page).getByRole("button")).toHaveCount(2);
+    await expect(page).toHaveURL(/\/keys\?q=user%3A$/);
 
-    expect(seedStatus, "bulk seed POST should succeed").toBeLessThan(400);
+    await filter.fill("*:9f2c");
+    await expect(page.getByText("1 of the keys match")).toBeVisible();
+    await expect(keyList(page).getByRole("button")).toHaveText([
+      "session:9f2c",
+    ]);
 
-    // 2. Type the prefix in the browser search. After the 250ms
-    //    debounce settles, both seeded keys appear as rows.
-    const pattern = page.getByLabel(/^Pattern$/i);
-    await pattern.fill(prefix);
-
-    const rowA = page.getByRole("row").filter({ hasText: seedA });
-    const rowB = page.getByRole("row").filter({ hasText: seedB });
-    await expect(rowA).toBeVisible({ timeout: 5_000 });
-    await expect(rowB).toBeVisible({ timeout: 5_000 });
-
-    // 3. Click row A. URL flips to ?k=<seedA> and the inspector
-    //    on the right surfaces the stored value.
-    await rowA.click();
-    await expect(page).toHaveURL(new RegExp(`\\?k=${seedA}`));
-    await expect(
-      page.getByRole("tabpanel").getByText("alpha", { exact: true }),
-    ).toBeVisible({ timeout: 5_000 });
+    await filter.fill("nothing-like-this");
+    await expect(page.getByText("No key matches")).toBeVisible();
   });
 
-  test("PUT → GET → DELETE round trip", async ({ page }) => {
-    await login(page);
-    const keyName = `e2e-roundtrip-${Date.now()}`;
+  test("explains a pattern the cache refuses", async ({ page }) => {
+    await signIn(page);
+    await page.goto("/keys");
+    await page.getByRole("textbox", { name: "Filter keys" }).fill("user:[");
 
-    // 1. Navigate to the key (not-found create-form path).
-    await page.goto(`/keys?k=${keyName}`);
-    await expect(page.getByText(/not found/i)).toBeVisible();
+    const alert = page.getByRole("main").getByRole("alert");
+    await expect(alert).toContainText("That filter did not work");
+    await expect(alert).toContainText("invalid glob pattern");
+  });
 
-    // 2. Fill value + TTL, Store. The detail view re-fetches
-    //    and flips to read mode (Text tab default).
-    await page.getByLabel(/value/i).fill("hello world");
-    await page.getByLabel(/TTL/i).fill("5m");
-    await page.getByRole("button", { name: /store/i }).click();
+  test("warns when a node did not answer the listing", async ({ page }) => {
+    await signIn(page);
+    await page.route("**/api/v1/cache/keys*", (route) =>
+      route.fulfill({
+        json: {
+          keys: ["user:0001"],
+          next_cursor: "",
+          total_matched: 1,
+          node: "node-1",
+          partial_nodes: ["node-4"],
+        },
+      }),
+    );
+    await page.goto("/keys");
 
-    // After re-fetch, the populated tabpanel surfaces the
-    // stored value.
     await expect(
-      page.getByRole("tabpanel").getByText("hello world", { exact: true }),
-    ).toBeVisible({ timeout: 10_000 });
-
-    // 3. Switch to Hex tab — sanity check the decode works.
-    await page.getByRole("tab", { name: /hex/i }).click();
-    await expect(
-      page.getByText("68 65 6c 6c 6f 20 77 6f 72 6c 64", { exact: false }),
+      page.getByText("node-4 did not answer. Keys held only there are missing"),
     ).toBeVisible();
+    await expect(keyList(page).getByRole("button")).toHaveText(["user:0001"]);
+  });
 
-    // 4. Delete via confirmation dialog. The trigger and the
-    //    confirm action both have `name: "Delete"`; scope by
-    //    role to disambiguate.
-    await page
-      .getByRole("button", { name: /^delete$/i })
-      .first()
-      .click();
-    await page
-      .getByRole("alertdialog")
-      .getByRole("button", { name: /^delete$/i })
-      .click();
+  test("pages through more keys than fit in one request", async ({ page }) => {
+    await stub.seed(
+      Array.from({ length: 230 }, (_, i) => ({
+        key: `item:${String(i + 1).padStart(4, "0")}`,
+        value: "x",
+      })),
+    );
+    await signIn(page);
+    await page.goto("/keys");
 
-    // Dialog dismissed → URL clears the search param OR the
-    // empty-state card renders. Either way we shouldn't see
-    // the previously-rendered value.
-    await expect(page.getByText("hello world")).not.toBeVisible({
-      timeout: 5_000,
+    await expect(page.getByText("230 keys")).toBeVisible();
+    await expect(keyList(page).getByRole("button")).toHaveCount(100);
+
+    await page.getByRole("button", { name: "Show 100 more" }).click();
+    await expect(keyList(page).getByRole("button")).toHaveCount(200);
+
+    await page.getByRole("button", { name: "Show 30 more" }).click();
+    await expect(keyList(page).getByRole("button")).toHaveCount(230);
+    await expect(keyList(page).getByRole("button").last()).toHaveText(
+      "item:0230",
+    );
+    await expect(
+      page.getByRole("button", { name: /Show \d+ more/ }),
+    ).toHaveCount(0);
+  });
+
+  test("shows a selected key with its JSON value indented", async ({
+    page,
+  }) => {
+    await stub.seed([
+      { key: "config:limits", value: '{"rps":50,"burst":100}' },
+    ]);
+    await signIn(page);
+    await page.goto("/keys");
+    await keyList(page).getByRole("button", { name: "config:limits" }).click();
+
+    await expect(page).toHaveURL(/\/keys\?key=config%3Alimits$/);
+    const detail = page.getByRole("article", { name: "Key config:limits" });
+    await expect(detail.getByRole("tab", { name: "JSON" })).toHaveAttribute(
+      "aria-selected",
+      "true",
+    );
+    await expect(detail.getByRole("tabpanel")).toHaveText(
+      '{\n  "rps": 50,\n  "burst": 100\n}',
+    );
+    await expect(detail.getByText("Never")).toBeVisible();
+    await expect(detail.getByText("node-1 primary")).toBeVisible();
+
+    await detail.getByRole("tab", { name: "Hex" }).click();
+    await expect(detail.getByRole("tabpanel")).toContainText(
+      "00000000  7b 22 72 70 73 22 3a 35",
+    );
+  });
+
+  test("counts down to the expiry of a key with a time to live", async ({
+    page,
+  }) => {
+    await stub.seed([{ key: "session:live", value: "x", ttlMs: 90_000 }]);
+    await signIn(page);
+    await page.goto("/keys?key=session%3Alive");
+
+    const detail = page.getByRole("article", { name: "Key session:live" });
+    await expect(detail.getByText(/^in 1 min \d+ s$/)).toBeVisible();
+  });
+
+  test("creates, reads and deletes a key made of awkward characters", async ({
+    page,
+  }) => {
+    const key = "odd/key?with#all 100% of it";
+    await signIn(page);
+    await page.goto("/keys");
+
+    await page.getByRole("button", { name: "New key" }).click();
+    const dialog = page.getByRole("dialog", { name: "New key" });
+    await dialog.getByLabel("Key", { exact: true }).fill(key);
+    await dialog.getByLabel("Value", { exact: true }).fill("still here");
+    await dialog.getByLabel("Time to live").fill("2h30m");
+    await dialog.getByRole("button", { name: "Store key" }).click();
+
+    await expect(page.getByText("Key stored")).toBeVisible();
+    const detail = page.getByRole("article", { name: `Key ${key}` });
+    await expect(detail.getByRole("tabpanel")).toHaveText("still here");
+    await expect(detail.getByText(/^in 2 h 29 min$/)).toBeVisible();
+    // The cache holds it under exactly this name, not under a piece of it.
+    expect(await stub.has(key)).toBe(true);
+    expect(await stub.has("odd")).toBe(false);
+
+    // The address of the screen is enough to come back to the key.
+    await page.reload();
+    await expect(detail.getByRole("tabpanel")).toHaveText("still here");
+    await expect(keyList(page).getByRole("button")).toHaveText([key]);
+
+    await detail.getByRole("button", { name: "Delete" }).click();
+    const confirm = page.getByRole("alertdialog", { name: "Delete this key?" });
+    await expect(confirm).toContainText(key);
+    await confirm.getByRole("button", { name: "Delete key" }).click();
+
+    await expect(page.getByText("Key deleted")).toBeVisible();
+    await expect(page.getByText("The cache is empty")).toBeVisible();
+    expect(await stub.has(key)).toBe(false);
+  });
+
+  test("edits a key in place", async ({ page }) => {
+    await stub.seed([{ key: "greeting", value: "hello" }]);
+    await signIn(page);
+    await page.goto("/keys?key=greeting");
+
+    const detail = page.getByRole("article", { name: "Key greeting" });
+    await detail.getByRole("button", { name: "Edit" }).click();
+    const dialog = page.getByRole("dialog", { name: "Edit key" });
+    await expect(dialog.getByLabel("Value", { exact: true })).toHaveValue(
+      "hello",
+    );
+    await dialog.getByLabel("Value", { exact: true }).fill("hello again");
+    await dialog.getByRole("button", { name: "Save changes" }).click();
+
+    await expect(page.getByText("Changes saved")).toBeVisible();
+    await expect(detail.getByRole("tabpanel")).toHaveText("hello again");
+  });
+
+  test("refuses a time to live it cannot read, before asking the cache", async ({
+    page,
+  }) => {
+    await signIn(page);
+    await page.goto("/keys");
+    await page.getByRole("button", { name: "New key" }).click();
+    const dialog = page.getByRole("dialog", { name: "New key" });
+    await dialog.getByLabel("Key", { exact: true }).fill("k");
+    await dialog.getByLabel("Time to live").fill("soon");
+    await dialog.getByRole("button", { name: "Store key" }).click();
+
+    await expect(dialog.getByRole("alert")).toContainText("30s, 5m or 2h30m");
+    expect(await stub.has("k")).toBe(false);
+  });
+
+  test("offers to create a key that does not exist", async ({ page }) => {
+    await signIn(page);
+    await page.goto("/keys?key=not-there-yet");
+
+    await expect(page.getByText("No key with this name")).toBeVisible();
+    await page.getByRole("button", { name: "Create it" }).click();
+
+    const dialog = page.getByRole("dialog", { name: "New key" });
+    await expect(dialog.getByLabel("Key", { exact: true })).toHaveValue(
+      "not-there-yet",
+    );
+    await dialog.getByLabel("Value", { exact: true }).fill("now it is");
+    await dialog.getByRole("button", { name: "Store key" }).click();
+
+    await expect(
+      page
+        .getByRole("article", { name: "Key not-there-yet" })
+        .getByRole("tabpanel"),
+    ).toHaveText("now it is");
+  });
+
+  test("opens a key from an address written the old way", async ({ page }) => {
+    await stub.seed([{ key: "greeting", value: "hello" }]);
+    await signIn(page);
+    await page.goto("/keys?k=greeting");
+    await expect(
+      page.getByRole("article", { name: "Key greeting" }).getByRole("tabpanel"),
+    ).toHaveText("hello");
+  });
+
+  test("gives a token without the write scope nothing to change", async ({
+    page,
+  }) => {
+    await stub.seed([{ key: "greeting", value: "hello" }]);
+    await signIn(page, { token: STUB_READ_TOKEN });
+    await page.goto("/keys?key=greeting");
+
+    const detail = page.getByRole("article", { name: "Key greeting" });
+    await expect(detail.getByRole("tabpanel")).toHaveText("hello");
+    await expect(page.getByRole("button", { name: "New key" })).toHaveCount(0);
+    await expect(detail.getByRole("button", { name: "Edit" })).toHaveCount(0);
+    await expect(detail.getByRole("button", { name: "Delete" })).toHaveCount(0);
+  });
+
+  test("changes the expiry of a binary value without touching the value", async ({
+    page,
+  }) => {
+    const bytes = new Uint8Array([0xff, 0x00, 0xfe, 0x10]);
+    const put = await fetch(`${STUB_API_URL}/v1/cache/blob`, {
+      method: "PUT",
+      headers: { authorization: `Bearer ${STUB_VALID_TOKEN}` },
+      body: bytes,
     });
+    expect(put.status).toBe(200);
+
+    await signIn(page);
+    await page.goto("/keys?key=blob");
+    await page.getByRole("button", { name: "Edit" }).click();
+    const dialog = page.getByRole("dialog", { name: "Edit key" });
+    await dialog.getByLabel("Time to live").fill("90s");
+    await dialog.getByRole("button", { name: "Save changes" }).click();
+    await expect(page.getByText("Changes saved")).toBeVisible();
+
+    const stored = await fetch(`${STUB_API_URL}/v1/cache/blob`, {
+      headers: { authorization: `Bearer ${STUB_VALID_TOKEN}` },
+    });
+    const envelope = (await stored.json()) as {
+      value: string;
+      ttl_ms?: number;
+    };
+    expect([...Buffer.from(envelope.value, "base64")]).toEqual([...bytes]);
+    // The time left, a moment after 90 seconds were set.
+    expect(envelope.ttl_ms).toBeGreaterThan(85_000);
+    expect(envelope.ttl_ms).toBeLessThanOrEqual(90_000);
+  });
+
+  test("edits a key whose name has spaces around it under that very name", async ({
+    page,
+  }) => {
+    await stub.seed([{ key: " spaced ", value: "before" }]);
+    await signIn(page);
+    await page.goto(`/keys?key=${encodeURIComponent(" spaced ")}`);
+
+    await page.getByRole("button", { name: "Edit" }).click();
+    const dialog = page.getByRole("dialog", { name: "Edit key" });
+    await dialog.getByRole("textbox", { name: "Value" }).fill("after");
+    await dialog.getByRole("button", { name: "Save changes" }).click();
+    await expect(page.getByText("Changes saved")).toBeVisible();
+
+    expect(await stub.has(" spaced ")).toBe(true);
+    expect(await stub.has("spaced")).toBe(false);
   });
 });

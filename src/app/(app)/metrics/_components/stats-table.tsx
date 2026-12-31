@@ -1,108 +1,72 @@
-"use client";
+import type { Stat, Stats } from "@/lib/api/metrics";
+import { formatCount, formatNanos } from "@/lib/format";
 
-import {
-  Card,
-  CardContent,
-  CardDescription,
-  CardHeader,
-  CardTitle,
-} from "@/components/ui/card";
-import {
-  Table,
-  TableBody,
-  TableCell,
-  TableHead,
-  TableHeader,
-  TableRow,
-} from "@/components/ui/table";
-import type { Stats } from "@/lib/api/metrics";
-import { LineChart } from "lucide-react";
+const KIND_LABEL: Record<Stat["kind"], string> = {
+  counter: "Counter",
+  gauge: "Gauge",
+  timing: "Timing",
+  unknown: "",
+};
 
-/**
- * Per-name stats from `/stats`. The cache exposes whatever
- * metrics the StatsCollector middleware has registered — names
- * are dynamic and we don't pretend to know them. Sorted by name
- * so a deterministic order makes scanning the same column
- * possible across reloads.
- */
-export function StatsTable({ stats }: { stats: Stats | undefined }) {
-  return (
-    <Card className="border-border/50 bg-card/60 backdrop-blur">
-      <CardHeader className="flex-row items-center gap-3 space-y-0">
-        <span className="bg-brand-muted text-primary ring-primary/30 flex h-9 w-9 items-center justify-center rounded-md ring-1">
-          <LineChart
-            aria-hidden
-            className="h-4 w-4"
-          />
-        </span>
-        <div>
-          <CardTitle>Per-name stats</CardTitle>
-          <CardDescription>
-            Statistical summaries from registered StatsCollectors.
-          </CardDescription>
-        </div>
-      </CardHeader>
-      <CardContent>
-        {stats === undefined ? (
-          <p className="text-muted-foreground text-sm">No stats data.</p>
-        ) : Object.keys(stats).length === 0 ? (
-          <p className="text-muted-foreground text-sm">
-            No metrics registered — the cache emits an empty map until a
-            StatsCollector middleware wraps the backend.
-          </p>
-        ) : (
-          <div className="overflow-x-auto">
-            <Table>
-              <TableHeader>
-                <TableRow>
-                  <TableHead>Name</TableHead>
-                  <TableHead className="text-right">Count</TableHead>
-                  <TableHead className="text-right">Mean</TableHead>
-                  <TableHead className="text-right">Median</TableHead>
-                  <TableHead className="text-right">Min</TableHead>
-                  <TableHead className="text-right">Max</TableHead>
-                  <TableHead className="text-right">Sum</TableHead>
-                </TableRow>
-              </TableHeader>
-              <TableBody>
-                {Object.entries(stats)
-                  .sort(([a], [b]) => a.localeCompare(b))
-                  .map(([name, stat]) => (
-                    <TableRow key={name}>
-                      <TableCell className="font-mono">{name}</TableCell>
-                      <TableCell className="text-right font-mono tabular-nums">
-                        {stat.Count.toLocaleString()}
-                      </TableCell>
-                      <TableCell className="text-right font-mono tabular-nums">
-                        {fmtFloat(stat.Mean)}
-                      </TableCell>
-                      <TableCell className="text-right font-mono tabular-nums">
-                        {fmtFloat(stat.Median)}
-                      </TableCell>
-                      <TableCell className="text-right font-mono tabular-nums">
-                        {stat.Min.toLocaleString()}
-                      </TableCell>
-                      <TableCell className="text-right font-mono tabular-nums">
-                        {stat.Max.toLocaleString()}
-                      </TableCell>
-                      <TableCell className="text-right font-mono tabular-nums">
-                        {stat.Sum.toLocaleString()}
-                      </TableCell>
-                    </TableRow>
-                  ))}
-              </TableBody>
-            </Table>
-          </div>
-        )}
-      </CardContent>
-    </Card>
-  );
+function format(stat: Stat, value: number): string {
+  return stat.kind === "timing" ? formatNanos(value) : formatCount(value);
 }
 
-function fmtFloat(n: number): string {
-  if (n === 0) return "0";
-  if (Math.abs(n) < 0.01) return n.toExponential(2);
-  if (Math.abs(n) < 1) return n.toFixed(3);
-  if (Math.abs(n) < 1000) return n.toFixed(2);
-  return Math.round(n).toLocaleString();
+/** What the cache records about its own background work. */
+export function StatsTable({ stats }: { stats: Stats }) {
+  const names = Object.keys(stats).sort();
+  return (
+    <div className="overflow-x-auto">
+      <table className="w-full min-w-[36rem] border-collapse">
+        <caption className="sr-only">Statistics the cache records</caption>
+        <thead>
+          <tr className="text-muted-foreground border-b text-left text-[0.8125rem]">
+            <th className="py-2 pr-3 font-normal">Name</th>
+            <th className="px-3 py-2 font-normal">Kind</th>
+            <th className="px-3 py-2 text-right font-normal">Latest</th>
+            <th className="px-3 py-2 text-right font-normal">Mean</th>
+            <th className="px-3 py-2 text-right font-normal">Lowest</th>
+            <th className="px-3 py-2 text-right font-normal">Highest</th>
+            <th className="py-2 pl-3 text-right font-normal">Samples</th>
+          </tr>
+        </thead>
+        <tbody>
+          {names.map((name) => {
+            const stat = stats[name]!;
+            return (
+              <tr
+                key={name}
+                className="border-b last:border-b-0"
+              >
+                <th
+                  scope="row"
+                  className="py-2 pr-3 text-left font-mono text-[0.8125rem] font-medium"
+                >
+                  {name}
+                </th>
+                <td className="text-muted-foreground px-3 py-2">
+                  {KIND_LABEL[stat.kind]}
+                </td>
+                <td className="tabular px-3 py-2 text-right whitespace-nowrap">
+                  {stat.value === null ? "" : format(stat, stat.value)}
+                </td>
+                <td className="tabular px-3 py-2 text-right whitespace-nowrap">
+                  {format(stat, stat.mean)}
+                </td>
+                <td className="tabular px-3 py-2 text-right whitespace-nowrap">
+                  {format(stat, stat.min)}
+                </td>
+                <td className="tabular px-3 py-2 text-right whitespace-nowrap">
+                  {format(stat, stat.max)}
+                </td>
+                <td className="tabular py-2 pl-3 text-right">
+                  {formatCount(stat.count)}
+                </td>
+              </tr>
+            );
+          })}
+        </tbody>
+      </table>
+    </div>
+  );
 }

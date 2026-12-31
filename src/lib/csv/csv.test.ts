@@ -37,6 +37,12 @@ describe("parseCsv", () => {
     expect(parseCsv("key,value\nfoo,")).toEqual([{ key: "foo", value: "" }]);
   });
 
+  it("reads past a byte order mark, which spreadsheet programs write", () => {
+    expect(parseCsv("\uFEFFkey,value\na,1\n")).toEqual([
+      { key: "a", value: "1" },
+    ]);
+  });
+
   it("throws on empty input (no header to derive columns)", () => {
     expect(() => parseCsv("")).toThrow(CsvParseError);
   });

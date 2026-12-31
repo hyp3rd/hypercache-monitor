@@ -1,4 +1,2 @@
-// Test setup runs before every test file. Jest-DOM matchers
-// (`toBeInTheDocument`, `toHaveClass`, etc.) need to be registered
-// here so React Testing Library tests get the assertion vocabulary.
+// Adds the jest-dom matchers, such as toBeInTheDocument, to expect.
 import "@testing-library/jest-dom/vitest";

@@ -4,8 +4,8 @@ node_modules/
 playwright-report/
 test-results/
 
-# Generated code (regenerate, never hand-format)
-src/lib/api/generated/
+# Written by Next on every build
+next-env.d.ts
 
 # Lockfiles + machine-managed
 package-lock.json

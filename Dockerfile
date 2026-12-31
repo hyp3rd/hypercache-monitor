@@ -1,15 +1,14 @@
 # syntax=docker/dockerfile:1
 
-################################################################################
-# Install dependencies
+# Dependencies, from the lockfile.
 FROM node:trixie-slim AS deps
 WORKDIR /app
 
 COPY ./package.json ./package-lock.json ./
 RUN npm ci --ignore-scripts
 
-################################################################################
-# Build the Next.js standalone output
+# The build. next.config.ts sets `output: "standalone"`, which produces a
+# server with only the modules it needs.
 FROM node:trixie-slim AS builder
 WORKDIR /app
 
@@ -18,47 +17,34 @@ COPY ./ .
 
 ENV NEXT_TELEMETRY_DISABLED=1
 
-# Next.js basePath is baked at build time. Default "/" → no prefix.
-# Set e.g. --build-arg BASE_URL=/web for OpenShift sub-path routing.
+# The path prefix the app is served under is fixed at build time. Pass
+# --build-arg BASE_URL=/monitor to serve it under /monitor.
 ARG BASE_URL=/
 ENV BASE_URL=${BASE_URL}
 
 RUN npm run build
 
-################################################################################
-# Runtime — distroless-style minimal image. Next.js standalone output
-# (next.config.ts: `output: "standalone"`) copies only the files the
-# server actually needs at runtime; we don't ship node_modules or the
-# full source tree.
+# The image that runs: the standalone server and the static files, without
+# the source tree or the full node_modules.
 FROM node:trixie-slim AS runner
 WORKDIR /app
 
 ENV NODE_ENV=production
 ENV NEXT_TELEMETRY_DISABLED=1
-# server.js binds 0.0.0.0:3000 by default; pin both for clarity
-# and to make logs explicit.
 ENV HOSTNAME=0.0.0.0
 ENV PORT=3000
 
-# Run as a non-root user — standard hardening for container images
-# that don't need root for any startup task. node:bookworm-slim
-# already provides the `node` user; we just chown the runtime tree
-# to it before switching.
+# Run as an unprivileged user.
 RUN groupadd --system --gid 1001 nodejs \
  && useradd  --system --uid 1001 --gid nodejs nextjs
 
-# Standalone bundle layout: server.js + minimal node_modules at the
-# root, .next/static for hashed assets. There's no `public/` in this
-# project today (every static asset is hashed under .next/static or
-# served via next/font); add a COPY here if `public/` is introduced.
+# The project has no public/ directory. If one is added, copy it here too.
 COPY --from=builder --chown=nextjs:nodejs /app/.next/standalone ./
 COPY --from=builder --chown=nextjs:nodejs /app/.next/static ./.next/static
 
-USER nextjs
+USER 1001
 EXPOSE 3000
 
-# `node server.js` is what the standalone bundle's entrypoint expects.
-# Don't replace with `npm start` — that re-runs `next start` which
-# requires the full node_modules tree (defeating the standalone
-# output's purpose).
+# The standalone server's entry point. `npm start` would not work here: it
+# needs the full node_modules.
 CMD ["node", "server.js"]

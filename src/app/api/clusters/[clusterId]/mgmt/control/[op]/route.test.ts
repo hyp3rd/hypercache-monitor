@@ -2,22 +2,7 @@ import { NextRequest } from "next/server";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { POST } from "./route";
 
-/**
- * Phase C2 admin-gated control route tests.
- *
- * Behavior the proxy guarantees:
- *   - 400 BAD_REQUEST on unknown op names (catch typos before
- *     they hit the upstream cache).
- *   - 403 FORBIDDEN when the session lacks admin scope (proxy's
- *     `requiredScope: "admin"` check; never reaches fetch).
- *   - Forwards to mgmt port `/<op>` with the operator's bearer
- *     when admin scope is present.
- *
- * Phase C1's `HYPERCACHE_MONITOR_ENABLE_ADMIN_OPS` env gate has
- * been retired (defense-in-depth belt that's no longer needed:
- * cache enforces admin-scope server-side; monitor enforces it
- * client-side via the post-C2 sealed real scopes from /v1/me).
- */
+// The admin scope is checked by the proxy before anything is sent.
 
 vi.mock("@/lib/auth/session", () => ({ activeSession: vi.fn() }));
 
@@ -52,9 +37,8 @@ afterEach(() => {
 });
 
 function makeReq(): NextRequest {
-  // Sec-Fetch-Site=same-origin satisfies the proxy's CSRF gate
-  // — modern browsers set it on every fetch and the proxy
-  // trusts it as the authoritative same-origin signal.
+  // Marks the request as same-origin, which the proxy requires of a
+  // request that changes data.
   return new NextRequest(
     new URL("http://localhost:3000/api/clusters/default/mgmt/control/evict"),
     { method: "POST", headers: { "sec-fetch-site": "same-origin" } },
@@ -69,8 +53,7 @@ function makeCtx(op: string): {
 
 describe("POST /api/clusters/[clusterId]/mgmt/control/[op]", () => {
   it("returns 400 + BAD_REQUEST for unknown ops (caught before scope check)", async () => {
-    // No activeSession mock needed — the unknown-op guard runs
-    // before proxyToCache, so the session is never consulted.
+    // An unknown operation is refused before the session is looked at.
     const res = await POST(makeReq(), makeCtx("nuke-from-orbit"));
     expect(res.status).toBe(400);
     expect((await res.json()).code).toBe("BAD_REQUEST");
@@ -89,9 +72,7 @@ describe("POST /api/clusters/[clusterId]/mgmt/control/[op]", () => {
   });
 
   it("returns 403 FORBIDDEN even when the session has read+write but not admin", async () => {
-    // Pins the inclusive (non-hierarchical) scope semantics:
-    // ScopeWrite alone does NOT imply ScopeAdmin. A token granted
-    // read+write scope still cannot evict.
+    // Scopes do not imply one another: write does not include admin.
     vi.mocked(activeSession).mockResolvedValueOnce({
       clusterId: "default",
       session: { token: "tok", identity: "rw", scopes: ["read", "write"] },
@@ -119,8 +100,7 @@ describe("POST /api/clusters/[clusterId]/mgmt/control/[op]", () => {
     expect(String(fetchMock.mock.calls[0]?.[0])).toBe(
       "http://cache:8081/evict",
     );
-    // Bearer token forwarded — operator's identity travels to the cache
-    // for any audit attribution the cache wires up later.
+    // The user's token goes to the cache.
     const init = fetchMock.mock.calls[0]?.[1] as RequestInit;
     const headers = new Headers(init.headers);
     expect(headers.get("authorization")).toBe("Bearer tok");

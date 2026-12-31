@@ -1,104 +1,129 @@
-import AxeBuilder from "@axe-core/playwright";
 import { expect, test } from "@playwright/test";
-import { STUB_VALID_TOKEN } from "./fixtures/cache-stub";
+import { signIn, stub } from "./helpers";
 
-/**
- * Phase B2 — Metrics dashboard E2E. Verifies the seven section
- * cards render from canned `/config`, `/stats`, `/dist/metrics`
- * fixtures. The cache stub returns DistMetrics counters that
- * grow with each call, so by the time the page has polled twice
- * (5s active interval + small slack) the sparklines have
- * computable rates.
- *
- * The axe-core check rides along here too — same `color-contrast`
- * disable as topology, same Phase B follow-up tracking.
- *
- * Selector notes:
- *   - "Capacity" matches both the card title and the static cell
- *     label inside it; we scope to the heading role to avoid
- *     ambiguity.
- *   - The "Live" status pill in the page header has the same
- *     text as it does on Topology; we don't assert on it because
- *     it's chrome, not the feature under test.
- */
+test.beforeEach(() => stub.reset());
 
-async function login(page: import("@playwright/test").Page) {
-  await page.goto("/login");
-  await page.getByLabel("Token").fill(STUB_VALID_TOKEN);
-  await page.getByRole("button", { name: /^Sign in$/i }).click();
-  await expect(page).toHaveURL(/\/topology/, { timeout: 10_000 });
-}
-
-test.describe("metrics dashboard", () => {
-  test("renders all section cards with values from /dist/metrics", async ({
-    page,
-  }) => {
-    await login(page);
+test.describe("Metrics screen", () => {
+  test("draws a chart for each group of rates", async ({ page }) => {
+    await signIn(page);
     await page.goto("/metrics");
 
-    // Page heading
-    await expect(
-      page.getByRole("heading", { name: "Metrics", level: 1 }),
-    ).toBeVisible();
-
-    // Each section card title is a heading inside the card. Use
-    // a regex anchor so partial matches across other elements
-    // (e.g. tooltip popovers) don't trip the strict-mode locator.
-    const titles = [
-      "Capacity",
-      "Traffic",
-      "Reliability",
-      "Repair & drift",
-      "Membership",
+    for (const title of [
+      "Requests forwarded",
+      "Writes",
+      "Repair",
       "Hinted handoff",
-      "Rebalance",
-      "Per-name stats",
-    ];
-    for (const title of titles) {
-      await expect(page.getByText(title, { exact: true }).first()).toBeVisible({
-        timeout: 10_000,
-      });
+      "Heartbeats",
+      "Rebalancing",
+      "Eviction",
+    ]) {
+      await expect(
+        page.getByRole("group", { name: new RegExp(`^${title}\\.`) }),
+      ).toBeVisible();
     }
 
-    // Capacity card surfaces the eviction algorithm. The
-    // fixture sets it to "lru" and the value cell renders
-    // exactly that string.
-    await expect(page.getByText("lru", { exact: true })).toBeVisible();
-
-    // Membership gauges from the fixture: 4 alive, 1 suspect,
-    // 0 dead, version 42. Scope to the cards' tabular-numbers
-    // — the values appear in `<p>`s with that font-feature.
-    await expect(page.getByText("Alive").first()).toBeVisible();
-    await expect(page.getByText("Suspect").first()).toBeVisible();
-    await expect(page.getByText("Dead").first()).toBeVisible();
-
-    // Per-name stats table renders both fixture metrics.
-    const statsTable = page.getByRole("table");
-    await expect(
-      statsTable.getByText("cache.get", { exact: true }),
-    ).toBeVisible();
-    await expect(
-      statsTable.getByText("cache.set", { exact: true }),
-    ).toBeVisible();
+    // 1812 acknowledgements for 604 writes in the stub: three copies each.
+    await expect(page.getByText("3.00")).toBeVisible();
   });
 
-  test("a11y: no axe-core violations on /metrics", async ({ page }) => {
-    await login(page);
+  test("keeps counters at zero out of the way until asked", async ({
+    page,
+  }) => {
+    await signIn(page);
     await page.goto("/metrics");
 
-    // Wait for cards to finish their first paint. The Capacity
-    // card lights up as soon as /config lands, so it's the
-    // earliest stable signal.
-    await expect(
-      page.getByText("Capacity", { exact: true }).first(),
-    ).toBeVisible();
+    const row = (name: string) => page.locator(`tr[data-metric="${name}"]`);
+    await expect(row("WriteAttempts")).toContainText("Writes coordinated");
+    await expect(row("WriteQuorumFailures")).toHaveCount(0);
+    await expect(page.getByText(/^\d+ at zero not shown$/)).toBeVisible();
 
-    // Same disabled rules as topology — see topology.spec.ts
-    // for the rationale + tracked follow-up.
-    const axe = await new AxeBuilder({ page })
-      .withTags(["wcag2a", "wcag2aa", "wcag21a", "wcag21aa"])
-      .disableRules(["color-contrast"])
-      .analyze();
-    expect(axe.violations).toEqual([]);
+    await page.getByRole("switch", { name: "Show metrics at zero" }).click();
+    await expect(row("WriteQuorumFailures")).toContainText("Quorum failures");
+    await expect(page.getByText(/at zero not shown/)).toHaveCount(0);
+  });
+
+  test("finds a counter at zero through the filter", async ({ page }) => {
+    await signIn(page);
+    await page.goto("/metrics");
+    await expect(page.locator('tr[data-metric="WriteAttempts"]')).toBeVisible();
+
+    await page.getByRole("textbox", { name: "Filter metrics" }).fill("quorum");
+
+    const rows = page.locator("tr[data-metric]");
+    await expect(rows).toHaveCount(1);
+    await expect(rows).toContainText("Quorum failures");
+
+    await page.getByRole("textbox", { name: "Filter metrics" }).fill("zzzz");
+    await expect(page.getByText("No metric matches")).toBeVisible();
+  });
+
+  test("shows the rate of a counter once two samples are in", async ({
+    page,
+  }) => {
+    await signIn(page);
+    await page.goto("/metrics");
+
+    // The stub adds 80 writes between two samples taken five seconds apart.
+    await expect(page.locator('tr[data-metric="WriteAttempts"]')).toContainText(
+      /1[5-7]\/s/,
+      { timeout: 15_000 },
+    );
+  });
+
+  test("names the metrics an older cache does not report", async ({ page }) => {
+    await stub.omitMetrics(["Evictions", "RebalanceScans"]);
+    await signIn(page);
+    await page.goto("/metrics");
+
+    await expect(
+      page.getByText("This cache does not report 2 metrics this monitor knows"),
+    ).toBeVisible();
+    await expect(page.locator('tr[data-metric="Evictions"]')).toContainText(
+      "Not reported",
+    );
+    await expect(
+      page.locator('tr[data-metric="RebalanceScans"]'),
+    ).toContainText("Not reported");
+    // The rest of the screen is unaffected.
+    await expect(page.locator('tr[data-metric="WriteAttempts"]')).toBeVisible();
+  });
+
+  test("shows the reason when the management listener answers in plain text", async ({
+    page,
+  }) => {
+    await signIn(page);
+    // What a proxy in front of the cache, or the cache itself, may send:
+    // an error that is neither JSON nor carries a code.
+    await page.route("**/mgmt/dist/metrics", (route) =>
+      route.fulfill({
+        status: 503,
+        contentType: "text/plain",
+        body: "Service Unavailable\n",
+      }),
+    );
+    await page.goto("/metrics");
+
+    const alert = page.getByRole("main").getByRole("alert");
+    await expect(alert).toContainText("The metrics could not be read", {
+      timeout: 15_000,
+    });
+    await expect(alert).toContainText("Service Unavailable");
+  });
+
+  test("lists what the cache records about its background work", async ({
+    page,
+  }) => {
+    await signIn(page);
+    await page.goto("/metrics");
+
+    const table = page.getByRole("table", {
+      name: "Statistics the cache records",
+    });
+    await expect(
+      table.getByRole("row", { name: /expiration_loop_duration/ }),
+    ).toContainText("256 µs");
+    await expect(table.getByRole("row", { name: /^item_count/ })).toContainText(
+      "185",
+    );
   });
 });

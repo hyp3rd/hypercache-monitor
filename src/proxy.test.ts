@@ -1,28 +1,15 @@
 import { NextRequest } from "next/server";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
-// Stub minimum env for the session module that proxy.ts imports.
-// The mocks below replace iron-session entirely, but the module
-// graph still evaluates `serverEnv` at import time.
+// The session module reads the environment when it is imported, even
+// though iron-session itself is mocked below.
 process.env.IRON_SESSION_SECRET = "x".repeat(48);
 process.env.HYPERCACHE_API_URL ??= "http://cache:8080";
 process.env.HYPERCACHE_MGMT_URL ??= "http://cache:8081";
 
-/**
- * Pins the edge proxy's two branches:
- *
- *   1. unauthenticated request → 307 redirect to /login built from
- *      the request's `Host` header (NOT `req.nextUrl`, which carries
- *      the listener bind address `0.0.0.0:3000` under Next.js
- *      standalone — see src/lib/url/host-base.ts for the rationale).
- *   2. authenticated request → NextResponse.next() with the iron-
- *      session cookie state preserved.
- *
- * The Host-header branch is the regression guard for the
- * `0.0.0.0`-redirect bug we hit in the OIDC docker stack — a
- * future refactor that resurrects `req.nextUrl.clone()` would put
- * unauthenticated operators on the wrong cookie scope.
- */
+// The redirect to the sign-in page must be built from the Host header.
+// Under a standalone build `req.nextUrl` carries the address the server
+// listens on (0.0.0.0), and a redirect there loses the session cookie.
 
 vi.mock("iron-session", () => ({ getIronSession: vi.fn() }));
 
@@ -40,13 +27,12 @@ function makeReq(
   return new NextRequest(new URL(url), { headers });
 }
 
-describe("edge proxy", () => {
+describe("request proxy", () => {
   it("redirects unauthenticated requests to /login on the operator-visible host", async () => {
     vi.mocked(getIronSession).mockResolvedValueOnce({} as unknown as never);
 
-    // Simulate the docker-stack shape: bind address shows up in
-    // req.nextUrl, but Host carries the canonical hostname.
-    const req = makeReq("http://0.0.0.0:3000/topology", {
+    // The listen address is in the URL; the real host is in the header.
+    const req = makeReq("http://0.0.0.0:3000/keys", {
       host: "monitor.example.com",
     });
 
@@ -60,7 +46,7 @@ describe("edge proxy", () => {
   it("uses X-Forwarded-Host when behind a proxy (k8s ingress / nginx)", async () => {
     vi.mocked(getIronSession).mockResolvedValueOnce({} as unknown as never);
 
-    const req = makeReq("http://internal.k8s.svc/topology", {
+    const req = makeReq("http://internal.k8s.svc/keys", {
       host: "internal.k8s.svc",
       "x-forwarded-host": "monitor.example.com",
       "x-forwarded-proto": "https",
@@ -79,7 +65,7 @@ describe("edge proxy", () => {
       activeClusterId: "default",
     } as unknown as never);
 
-    const req = makeReq("http://localhost:3000/topology", {
+    const req = makeReq("http://localhost:3000/keys", {
       host: "localhost:3000",
     });
 

@@ -1,19 +1,8 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
-/**
- * Pins the env-loader's two operational modes:
- *   - runtime: zod validates `process.env` at module load and
- *     fails fast on missing/invalid fields (the auth-bypass
- *     prevention property)
- *   - build: NEXT_PHASE=phase-production-build skips validation
- *     so `next build` page-data collection succeeds without
- *     runtime secrets in the build context (Docker image build)
- *
- * Each test re-imports the module via `vi.resetModules()` so the
- * top-level `loadEnv()` evaluates against the freshly stubbed
- * env. Without resetModules the first import would cache the
- * module evaluation and subsequent stubs would be invisible.
- */
+// Each test stubs the environment and then imports the module again: it
+// validates when it is evaluated, and `vi.resetModules()` makes that
+// happen once per test.
 
 const VALID_SECRET = "x".repeat(48); // satisfies min(32) — generated value-shape, not a real secret
 
@@ -27,12 +16,9 @@ afterEach(() => {
 });
 
 describe("env/server runtime mode", () => {
-  it("throws on missing IRON_SESSION_SECRET (the only env-validator-required field post-C1)", async () => {
-    // Phase C1 made HYPERCACHE_API_URL / HYPERCACHE_MGMT_URL
-    // optional in the env validator (the cluster loader enforces
-    // "at least one cluster source is configured" separately).
-    // IRON_SESSION_SECRET is still strictly required here — no
-    // session sealing without it.
+  it("throws on missing IRON_SESSION_SECRET, the only variable the schema requires", async () => {
+    // The cluster URLs are optional here: the cluster loader checks that
+    // some source of clusters is configured.
     vi.stubEnv("NEXT_PHASE", "");
     vi.stubEnv("HYPERCACHE_API_URL", "");
     vi.stubEnv("HYPERCACHE_MGMT_URL", "");
@@ -64,7 +50,7 @@ describe("env/server runtime mode", () => {
     expect(serverEnv.HYPERCACHE_API_URL).toBe("http://cache:8080");
     expect(serverEnv.HYPERCACHE_MGMT_URL).toBe("http://cache:8081");
     expect(serverEnv.IRON_SESSION_SECRET).toBe(VALID_SECRET);
-    // Default applied — schema declares `IRON_SESSION_COOKIE_NAME: ...default("hcm_session")`
+    // The schema's default.
     expect(serverEnv.IRON_SESSION_COOKIE_NAME).toBe("hcm_session");
   });
 
@@ -78,12 +64,9 @@ describe("env/server runtime mode", () => {
   });
 });
 
-describe("env/server OIDC config (Phase C)", () => {
-  // Helper: clear AUTH_OIDC_* + AUTH_SECRET from the actual process.env
-  // so zod sees them as undefined. vi.stubEnv("X", "") sets X to the
-  // empty string, which is a present-but-invalid value for `.url()`
-  // and `.min(N)` fields — not equivalent to undefined. Tests that
-  // need fields absent must delete them.
+describe("env/server OIDC config", () => {
+  // Removes the variables outright. `vi.stubEnv(name, "")` would leave an
+  // empty string, which the schema takes for a value and rejects.
   const clearOIDCEnv = () => {
     delete process.env.AUTH_OIDC_ISSUER;
     delete process.env.AUTH_OIDC_CLIENT_ID;
@@ -103,9 +86,7 @@ describe("env/server OIDC config (Phase C)", () => {
 
     const { serverEnv } = await import("./server");
     expect(serverEnv.AUTH_OIDC_ISSUER).toBeUndefined();
-    // Defaults applied even when OIDC is disabled — the schema
-    // exposes AUTH_OIDC_PROVIDER_NAME as a non-optional default
-    // string so callers can read it unconditionally.
+    // The defaults are there whether or not OIDC is on.
     expect(serverEnv.AUTH_OIDC_PROVIDER_NAME).toBe("Identity Provider");
     expect(serverEnv.AUTH_OIDC_SCOPES).toBe("openid profile email");
   });
@@ -117,7 +98,7 @@ describe("env/server OIDC config (Phase C)", () => {
     vi.stubEnv("HYPERCACHE_MGMT_URL", "http://cache:8081");
     vi.stubEnv("IRON_SESSION_SECRET", VALID_SECRET);
     vi.stubEnv("AUTH_OIDC_ISSUER", "https://idp.example.com");
-    // Deliberately omit AUTH_OIDC_CLIENT_ID + SECRET + AUTH_SECRET.
+    // No client ID, client secret or AUTH_SECRET.
 
     await expect(import("./server")).rejects.toThrow(/AUTH_OIDC_CLIENT_ID/);
   });
@@ -188,12 +169,8 @@ describe("env/server OIDC config (Phase C)", () => {
   });
 
   it("requires AUTH_URL when OIDC is enabled in production", async () => {
-    // The bug class this guards: in standalone Next.js + a real
-    // proxy, missing AUTH_URL makes auth.js build redirect_uri from
-    // the request Host header (= bind address, not the operator-
-    // visible host). The IdP rejects the redirect_uri at the very
-    // first redirect — confusing failure mode at request time, much
-    // cheaper to fail at boot.
+    // Without AUTH_URL behind a proxy, auth.js would send the provider a
+    // redirect_uri built from the listen address.
     clearOIDCEnv();
     vi.stubEnv("NEXT_PHASE", "");
     vi.stubEnv("NODE_ENV", "production");
@@ -204,12 +181,12 @@ describe("env/server OIDC config (Phase C)", () => {
     vi.stubEnv("AUTH_OIDC_CLIENT_ID", "client-abc");
     vi.stubEnv("AUTH_OIDC_CLIENT_SECRET", "client-secret-xyz");
     vi.stubEnv("AUTH_SECRET", VALID_SECRET);
-    // AUTH_URL deliberately omitted.
+    // No AUTH_URL.
 
     await expect(import("./server")).rejects.toThrow(/AUTH_URL/);
   });
 
-  it("does NOT require AUTH_URL outside production (dev / test)", async () => {
+  it("does not require AUTH_URL outside production (dev / test)", async () => {
     clearOIDCEnv();
     vi.stubEnv("NEXT_PHASE", "");
     vi.stubEnv("NODE_ENV", "development");
@@ -244,10 +221,8 @@ describe("env/server build phase", () => {
     vi.stubEnv("HYPERCACHE_MGMT_URL", "");
     vi.stubEnv("IRON_SESSION_SECRET", "");
 
-    // No throw → page-data collection inside `next build` proceeds.
-    // The exported `serverEnv` is process.env cast to the schema
-    // type; runtime processes re-evaluate this module with real
-    // env, so this build-time looseness doesn't reach production.
+    // `serverEnv` is then the raw environment; a server validates it when
+    // it starts.
     await expect(import("./server")).resolves.toBeDefined();
   });
 

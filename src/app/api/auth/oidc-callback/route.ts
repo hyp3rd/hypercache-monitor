@@ -6,34 +6,14 @@ import type { NextRequest } from "next/server";
 import { NextResponse } from "next/server";
 import { z } from "zod";
 
-/**
- * Phase C OIDC post-callback handler. Wired as the `callbackUrl`
- * for the auth.js sign-in flow on `/login` — auth.js completes the
- * OAuth dance against the IdP, then redirects the operator here
- * with the iron-session-bridge work to do:
- *
- *   1. Read the IdP-issued access token from the auth.js session
- *      (auth() helper; access_token surfaces on the augmented
- *      session shape via the jwt + session callbacks in oidc.ts).
- *   2. Probe the chosen cluster's `/v1/me` with the access token,
- *      same as the static-bearer login route.
- *   3. Seal `session.sessions[clusterId]` with `source: "oidc"`
- *      so logout knows to also call auth.js's signOut().
- *   4. Redirect the operator to `/topology` (or to a stored
- *      next URL when one is provided in the request).
- *
- * Why two cookies (auth.js + iron-session): auth.js manages the
- * IdP-issued OIDC tokens (refresh, expiry); iron-session stores
- * the per-cluster bindings the proxy reads. Splitting them keeps
- * the proxy unaware of OIDC vs static — every read path sees the
- * same `{ token, identity, scopes, source? }` shape. v2 may
- * collapse them when token-refresh ships.
- *
- * Cluster context survives the IdP roundtrip via the `cluster`
- * query param the login form encodes into the auth.js
- * `callbackUrl` (auth.js validates the URL is same-origin so we
- * don't need to sign it ourselves).
- */
+// Where auth.js sends the browser after a sign-in at the identity
+// provider. auth.js holds the provider's tokens; this route binds the
+// signed-in user to a cluster. It tries the access token against the
+// cluster's `/v1/me`, as the token sign-in does, and stores the identity
+// and scopes the cache reports in the session cookie.
+//
+// The cluster arrives in the `cluster` query parameter, which the
+// sign-in form put into the callback URL.
 
 const querySchema = z.object({
   cluster: z
@@ -80,17 +60,9 @@ export async function GET(req: NextRequest): Promise<Response> {
     );
   }
 
-  // Read the auth.js session — the access token lives there per
-  // the session callback in oidc.ts. Three branches:
-  //
-  //   - missing accessToken → operator hit this route without
-  //     completing the IdP dance (deep-link, stale tab); bounce
-  //     to /login.
-  //   - error: "RefreshAccessTokenError" → auth.js's jwt callback
-  //     tried to refresh against the IdP and was rejected (revoked
-  //     session, network hiccup, refresh-token rotation race).
-  //     Probing /v1/me with the stale accessToken would 401; bounce
-  //     to /login so the operator gets a clean re-auth instead.
+  // No usable token: the route was opened without a sign-in behind it,
+  // or the refresh of an old token was rejected. Either way the user
+  // signs in again.
   const authSession = (await auth()) as {
     accessToken?: string;
     error?: string;
@@ -107,17 +79,15 @@ export async function GET(req: NextRequest): Promise<Response> {
       },
     );
     return NextResponse.redirect(
-      new URL(`/login?cluster=${encodeURIComponent(clusterId)}`, base),
+      new URL(
+        `${req.nextUrl.basePath}/login?cluster=${encodeURIComponent(clusterId)}`,
+        base,
+      ),
     );
   }
 
   const accessToken = authSession.accessToken;
 
-  // Probe the cluster's /v1/me with the IdP-issued access token.
-  // Cache's ServerVerify hook (Phase C) validates signature +
-  // claims and returns the resolved identity + scopes. Same
-  // shape as the static-bearer probe; the bearer source is the
-  // only difference.
   const meUrl = new URL("/v1/me", cluster.apiBaseUrl);
   let probe: Response;
   try {
@@ -125,6 +95,7 @@ export async function GET(req: NextRequest): Promise<Response> {
       method: "GET",
       headers: { authorization: `Bearer ${accessToken}` },
       cache: "no-store",
+      signal: AbortSignal.timeout(8_000),
     });
   } catch (err) {
     return NextResponse.json(
@@ -188,30 +159,18 @@ export async function GET(req: NextRequest): Promise<Response> {
   const identity = meParsed.data.id;
   const scopes: Scope[] = meParsed.data.scopes;
 
-  // Construct the redirect FIRST, then bind iron-session to it via
-  // the (req, res) overload (`getSessionFor`). session.save()
-  // writes Set-Cookie directly onto this response. The cookieStore
-  // overload from `next/headers` does NOT reliably propagate onto
-  // a freshly-constructed `NextResponse.redirect()` in Next.js 16
-  // — sealing succeeds without error, but the cookie is silently
-  // dropped from the redirect, the next request sees an empty
-  // iron-session, and the proxy bounces the operator to /login.
-  // See src/lib/auth/session.ts:getSessionFor for the rationale.
-  const redirect = NextResponse.redirect(new URL("/topology", base));
+  // The session is bound to the redirect response itself. Saved through
+  // `cookies()` instead, the cookie does not reach a redirect, and the
+  // user lands back on the sign-in page (see `getSessionFor`).
+  const redirect = NextResponse.redirect(
+    new URL(`${req.nextUrl.basePath}/`, base),
+  );
   const session = await getSessionFor(req, redirect);
   session.activeClusterId = clusterId;
-  // For OIDC-sourced bindings we deliberately DO NOT store the
-  // access token in iron-session. The token can be 900+ chars
-  // and, after iron-session's encryption + base64 expansion, can
-  // push the whole cookie past the 4 KiB per-cookie limit some
-  // browsers enforce — Chrome silently drops the cookie when it
-  // exceeds that and the next request lands on /login.
-  //
-  // The proxy reads the LIVE token via `activeSession`'s OIDC
-  // bridge, which calls auth.js for the current (possibly
-  // refreshed) accessToken. Storing an empty string here keeps
-  // the `ClusterSession.token` field type-stable without
-  // shouldering the size cost.
+  // The access token is not stored. It can run to a kilobyte, and sealed
+  // into the cookie it can push the cookie past the 4 KiB browsers
+  // accept, which drops the cookie without a trace. `activeSession` reads
+  // the current token from auth.js on every request instead.
   session.sessions = {
     ...(session.sessions ?? {}),
     [clusterId]: { token: "", identity, scopes, source: "oidc" },

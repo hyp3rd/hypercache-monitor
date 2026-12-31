@@ -1,45 +1,21 @@
-/*
- * Tailwind v4 reads its theme tokens straight from CSS — no
- * `tailwind.config.js` file. The `@theme inline` block below
- * exposes shadcn/ui-shaped tokens to Tailwind utilities, plus
- * a dedicated brand violet ramp the control panel uses for
- * accents (primary actions, focus rings, brand mark).
- *
- * Fonts come in via `--font-sans` / `--font-mono` CSS vars,
- * which `src/app/layout.tsx` populates from `next/font/google`
- * (Inter for UI, JetBrains Mono for data / hashes / IDs).
- *
- * Dark mode is the default for ops engineers; the `:root`
- * block defines the light tokens, the `.dark` block overrides
- * for dark. `next-themes` toggles the `.dark` class on
- * `<html>`.
- */
-
 @import "tailwindcss";
 @import "tw-animate-css";
 
 @custom-variant dark (&:is(.dark *));
 
+/*
+ * The interface itself is ink on paper. Color is kept for two things: data
+ * (the blue of the ring and the charts) and state (the four status colors,
+ * always next to an icon and a word). Nothing is colored for decoration.
+ */
+
 @theme inline {
-  /* Roboto family (loaded via next/font/google in layout.tsx).
-   * --font-sans  → body / UI / table data    (Roboto)
-   * --font-serif → headings (h1-h6)          (Roboto Slab)
-   * --font-mono  → IDs, hashes, counters     (Roboto Mono)
-   *
-   * The fallback chain after each var keeps the page legible
-   * while next/font is fetching — system Roboto on Android is
-   * the closest fallback for sans, default mono for the
-   * monospaced ramp.
-   */
   --font-sans:
-    var(--font-sans), Roboto, ui-sans-serif, system-ui, -apple-system,
-    "Segoe UI", "Helvetica Neue", Arial, sans-serif;
-  --font-serif:
-    var(--font-serif), "Roboto Slab", ui-serif, Georgia, Cambria,
-    "Times New Roman", Times, serif;
+    var(--font-atkinson), ui-sans-serif, system-ui, -apple-system, "Segoe UI",
+    sans-serif;
   --font-mono:
-    var(--font-mono), "Roboto Mono", ui-monospace, SFMono-Regular, "SF Mono",
-    Menlo, Consolas, "Liberation Mono", monospace;
+    var(--font-atkinson-mono), ui-monospace, SFMono-Regular, Menlo, Consolas,
+    monospace;
 
   --color-background: var(--background);
   --color-foreground: var(--foreground);
@@ -60,158 +36,164 @@
   --color-border: var(--border);
   --color-input: var(--input);
   --color-ring: var(--ring);
-  --color-brand: var(--brand);
-  --color-brand-foreground: var(--brand-foreground);
-  --color-brand-muted: var(--brand-muted);
 
-  --radius-sm: calc(var(--radius) - 4px);
-  --radius-md: calc(var(--radius) - 2px);
-  --radius-lg: var(--radius);
-  --radius-xl: calc(var(--radius) + 4px);
+  --color-faint: var(--faint);
+  --color-line-strong: var(--line-strong);
+
+  --color-data: var(--data);
+  --color-data-soft: var(--data-soft);
+  --color-series-1: var(--series-1);
+  --color-series-2: var(--series-2);
+  --color-series-3: var(--series-3);
+  --color-series-4: var(--series-4);
+  --color-grid: var(--grid);
+  --color-axis: var(--axis);
+
+  --color-good: var(--good);
+  --color-warning: var(--warning);
+  --color-serious: var(--serious);
+  --color-critical: var(--critical);
+
+  --radius-sm: 4px;
+  --radius-md: 6px;
+  --radius-lg: 8px;
+  --radius-xl: 12px;
 }
 
 :root {
-  --radius: 0.625rem;
+  color-scheme: light;
 
-  /* Light theme — soft surfaces, violet primary. */
-  --background: oklch(0.99 0 0);
-  --foreground: oklch(0.18 0.01 285);
-  --card: oklch(1 0 0);
-  --card-foreground: oklch(0.18 0.01 285);
-  --popover: oklch(1 0 0);
-  --popover-foreground: oklch(0.18 0.01 285);
-  --primary: oklch(0.55 0.22 295);
-  --primary-foreground: oklch(0.98 0 0);
-  --secondary: oklch(0.96 0.01 285);
-  --secondary-foreground: oklch(0.22 0.01 285);
-  --muted: oklch(0.96 0.005 285);
-  --muted-foreground: oklch(0.5 0.02 285);
-  --accent: oklch(0.95 0.03 295);
-  --accent-foreground: oklch(0.4 0.18 295);
-  --destructive: oklch(0.6 0.23 25);
-  --destructive-foreground: oklch(0.98 0 0);
-  --border: oklch(0.92 0.005 285);
-  --input: oklch(0.92 0.005 285);
-  --ring: oklch(0.55 0.22 295);
+  /* Height of the top bar: two rows until the navigation fits beside the
+     brand, one from there. */
+  --shell-height: 6rem;
 
-  --brand: oklch(0.55 0.22 295);
-  --brand-foreground: oklch(0.98 0 0);
-  --brand-muted: oklch(0.6 0.18 295 / 0.15);
+  --background: #f4f5f7;
+  --foreground: #16181d;
+  --card: #ffffff;
+  --card-foreground: #16181d;
+  --popover: #ffffff;
+  --popover-foreground: #16181d;
+  --primary: #16181d;
+  --primary-foreground: #ffffff;
+  --secondary: #eceef2;
+  --secondary-foreground: #16181d;
+  --muted: #eceef2;
+  --muted-foreground: #5a6170;
+  --accent: #eceef2;
+  --accent-foreground: #16181d;
+  --destructive: #c02a2b;
+  --destructive-foreground: #ffffff;
+  --border: #e1e4e9;
+  --input: #c9ced7;
+  --ring: #16181d;
+
+  --faint: #7d8492;
+  --line-strong: #c9ced7;
+
+  /* Data. The ring uses the pair as an ordered ramp: primary, replica. */
+  --data: #257de0;
+  --data-soft: #84b9f3;
+  --series-1: #257de0;
+  --series-2: #f47230;
+  --series-3: #00b894;
+  --series-4: #f2a600;
+  --grid: #e7e9ed;
+  --axis: #c2c7cf;
+
+  /* State. Never used for a data series. */
+  --good: #0aac23;
+  --warning: #fbb315;
+  --serious: #f18a59;
+  --critical: #dc3c3d;
 }
 
 .dark {
-  /* Dark theme — deep violet-tinted neutrals with a vivid
-   * primary. Borders are a touch warmer than pure gray so
-   * dense data tables still have visible separators.
-   */
-  --background: oklch(0.16 0.012 280);
-  --foreground: oklch(0.96 0.005 285);
-  --card: oklch(0.2 0.015 282);
-  --card-foreground: oklch(0.96 0.005 285);
-  --popover: oklch(0.2 0.015 282);
-  --popover-foreground: oklch(0.96 0.005 285);
-  --primary: oklch(0.72 0.21 295);
-  --primary-foreground: oklch(0.18 0.01 285);
-  --secondary: oklch(0.28 0.015 282);
-  --secondary-foreground: oklch(0.96 0.005 285);
-  --muted: oklch(0.26 0.012 282);
-  --muted-foreground: oklch(0.7 0.02 285);
-  --accent: oklch(0.36 0.07 295);
-  --accent-foreground: oklch(0.96 0.01 295);
-  --destructive: oklch(0.7 0.22 22);
-  --destructive-foreground: oklch(0.98 0 0);
-  --border: oklch(0.32 0.018 282);
-  --input: oklch(0.28 0.015 282);
-  --ring: oklch(0.72 0.21 295);
+  color-scheme: dark;
 
-  --brand: oklch(0.72 0.21 295);
-  --brand-foreground: oklch(0.18 0.01 285);
-  --brand-muted: oklch(0.55 0.2 295 / 0.18);
+  --background: #0e1013;
+  --foreground: #edeef1;
+  --card: #16181c;
+  --card-foreground: #edeef1;
+  --popover: #1b1e23;
+  --popover-foreground: #edeef1;
+  --primary: #edeef1;
+  --primary-foreground: #0e1013;
+  --secondary: #23262c;
+  --secondary-foreground: #edeef1;
+  --muted: #1f2227;
+  --muted-foreground: #a0a6b1;
+  --accent: #23262c;
+  --accent-foreground: #edeef1;
+  --destructive: #dc3c3d;
+  --destructive-foreground: #ffffff;
+  --border: #272b32;
+  --input: #3a3f48;
+  --ring: #edeef1;
+
+  --faint: #7b828e;
+  --line-strong: #3a3f48;
+
+  --data: #338ced;
+  --data-soft: #1757ac;
+  --series-1: #338ced;
+  --series-2: #e76624;
+  --series-3: #00a888;
+  --series-4: #d28e05;
+  --grid: #262a30;
+  --axis: #454a54;
+}
+
+@media (min-width: 64rem) {
+  :root {
+    --shell-height: 3.25rem;
+  }
 }
 
 @layer base {
   * {
     @apply border-border;
   }
+
+  html {
+    -webkit-text-size-adjust: 100%;
+  }
+
   body {
-    @apply bg-background text-foreground;
-    font-feature-settings:
-      "rlig" 1,
-      "calt" 1;
+    @apply bg-background text-foreground text-sm;
     text-rendering: optimizeLegibility;
     -webkit-font-smoothing: antialiased;
     -moz-osx-font-smoothing: grayscale;
   }
 
-  /* Roboto Slab on every heading. Ops control panel sections
-   * read with stronger character contrast vs the body Roboto;
-   * the slab face is also forgiving at large sizes (the cluster
-   * page header lives at 3xl) where geometric sans tends to
-   * feel anonymous.
-   *
-   * Tighter tracking on h1/h2 — Roboto Slab's default tracking
-   * is generous; the panel benefits from a denser headline.
-   */
-  h1,
-  h2,
-  h3,
-  h4,
-  h5,
-  h6 {
-    font-family: var(--font-serif);
-    font-feature-settings: "ss01" 1;
-  }
-  h1,
-  h2 {
-    letter-spacing: -0.015em;
-  }
-
-  /* High-contrast focus rings for keyboard navigation —
-   * Lighthouse a11y >= 95 (Phase A verification target).
-   */
   :focus-visible {
     outline: 2px solid var(--ring);
     outline-offset: 2px;
   }
 
-  /* Tabular numbers everywhere there's a `font-mono` class —
-   * counters in tables and stats stay aligned column-to-column.
-   */
-  .font-mono {
+  /* Identifiers and figures line up in columns. */
+  .font-mono,
+  .tabular {
     font-variant-numeric: tabular-nums;
+  }
+
+  /* Atkinson Hyperlegible Mono is set wide; pulled in a little it sits
+     better beside the sans. */
+  .font-mono {
+    letter-spacing: -0.02em;
+  }
+
+  ::selection {
+    background: color-mix(in srgb, var(--data) 28%, transparent);
   }
 }
 
-/* Subtle grid backdrop for the auth shell — gives the login
- * card depth without resorting to a stock photo. Pure CSS,
- * no images, scales fluidly.
- */
-.grid-backdrop {
-  background-image:
-    linear-gradient(
-      to right,
-      oklch(from var(--foreground) l c h / 0.04) 1px,
-      transparent 1px
-    ),
-    linear-gradient(
-      to bottom,
-      oklch(from var(--foreground) l c h / 0.04) 1px,
-      transparent 1px
-    );
-  background-size: 32px 32px;
-}
-
-/* Soft glow utility — used on alive-state badges and the
- * brand mark so the eye lands on healthy state first.
- */
-.brand-glow {
-  box-shadow:
-    0 0 0 1px oklch(from var(--brand) l c h / 0.3),
-    0 4px 24px -4px oklch(from var(--brand) l c h / 0.4);
-}
-
-.alive-glow {
-  box-shadow:
-    0 0 0 1px oklch(0.7 0.18 152 / 0.25),
-    0 0 12px -2px oklch(0.7 0.18 152 / 0.4);
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+    scroll-behavior: auto !important;
+  }
 }

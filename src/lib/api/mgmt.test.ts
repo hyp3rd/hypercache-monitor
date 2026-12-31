@@ -1,145 +1,189 @@
-import { describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   clusterMembersSchema,
   clusterRingSchema,
+  fetchMgmt,
   heartbeatSchema,
   vnodeSchema,
 } from "./mgmt";
 
-/**
- * Schema fixture tests. The mgmt HTTP wrapper is hand-written
- * (no OpenAPI on port 8081), so these tests are the contract:
- * they fail loudly when the cache changes a wire shape, and
- * the wrapper updates explicitly rather than silently
- * accepting drifted data.
- *
- * The fixtures here are the actual responses observed from a
- * running cluster (5 nodes, 320 vnodes, replication=3) to keep
- * the tests pinned to reality.
- */
+// The management listener has no OpenAPI document, so these fixtures are
+// the record of its wire format. They are copied from a running cluster.
 
-describe("memberSchema (PascalCase wire → camelCase parsed)", () => {
-  it("transforms PascalCase fields and accepts state enums", () => {
-    const fixture = {
+function members(...states: string[]) {
+  return {
+    replication: 3,
+    virtualNodes: 64,
+    members: states.map((state, i) => ({
+      ID: `node-${i + 1}`,
+      Address: `hypercache-${i + 1}:7946`,
+      State: state,
+      Incarnation: 1,
+    })),
+  };
+}
+
+describe("clusterMembersSchema", () => {
+  it("renames the Go field names", () => {
+    const parsed = clusterMembersSchema.parse(members("alive"));
+    expect(parsed).toEqual({
       replication: 3,
       virtualNodes: 64,
       members: [
         {
-          ID: "node-1",
-          Address: "hypercache-1:7946",
-          State: "alive",
-          Incarnation: 723,
-        },
-        {
-          ID: "node-5",
-          Address: "hypercache-5:7946",
-          State: "alive",
-          Incarnation: 1,
+          id: "node-1",
+          address: "hypercache-1:7946",
+          state: "alive",
+          incarnation: 1,
         },
       ],
-    };
-    const parsed = clusterMembersSchema.parse(fixture);
-    expect(parsed.members).toEqual([
-      {
-        id: "node-1",
-        address: "hypercache-1:7946",
-        state: "alive",
-        incarnation: 723,
-      },
-      {
-        id: "node-5",
-        address: "hypercache-5:7946",
-        state: "alive",
-        incarnation: 1,
-      },
+    });
+  });
+
+  it("accepts every state the cache reports", () => {
+    const parsed = clusterMembersSchema.parse(
+      members("alive", "suspect", "dead", "left"),
+    );
+    expect(parsed.members.map((m) => m.state)).toEqual([
+      "alive",
+      "suspect",
+      "dead",
+      "left",
     ]);
-    expect(parsed.replication).toBe(3);
-    expect(parsed.virtualNodes).toBe(64);
   });
 
-  it("rejects unknown state enum values", () => {
-    const bad = {
-      replication: 3,
-      virtualNodes: 64,
-      members: [{ ID: "n", Address: "x:1", State: "zombie", Incarnation: 0 }],
-    };
-    const result = clusterMembersSchema.safeParse(bad);
-    expect(result.success).toBe(false);
+  it("reads a state it does not know as unknown instead of failing", () => {
+    const parsed = clusterMembersSchema.parse(members("alive", "quarantined"));
+    expect(parsed.members.map((m) => m.state)).toEqual(["alive", "unknown"]);
   });
 
-  it("accepts every documented state (alive/suspect/dead/draining)", () => {
-    for (const state of ["alive", "suspect", "dead", "draining"]) {
-      const fixture = {
-        replication: 1,
-        virtualNodes: 1,
-        members: [{ ID: "n", Address: "x:1", State: state, Incarnation: 0 }],
-      };
-      expect(clusterMembersSchema.parse(fixture).members[0]?.state).toBe(state);
-    }
+  it("orders members by ID, numbers by value", () => {
+    const wire = members("alive", "alive", "alive");
+    wire.members[0]!.ID = "node-10";
+    wire.members[1]!.ID = "node-2";
+    wire.members[2]!.ID = "node-1";
+    expect(clusterMembersSchema.parse(wire).members.map((m) => m.id)).toEqual([
+      "node-1",
+      "node-2",
+      "node-10",
+    ]);
   });
 });
 
-describe("vnodeSchema (string → {hash, ownerId})", () => {
-  it("splits hash:ownerId on the rightmost colon", () => {
-    const parsed = vnodeSchema.parse("0018e9cedb208d91:node-2");
-    expect(parsed).toEqual({ hash: "0018e9cedb208d91", ownerId: "node-2" });
+describe("vnodeSchema", () => {
+  it("splits hash and owner", () => {
+    expect(vnodeSchema.parse("0018e9cedb208d91:node-2")).toEqual({
+      hash: "0018e9cedb208d91",
+      ownerId: "node-2",
+    });
   });
 
-  it("preserves colons inside the hash by splitting on the LAST colon", () => {
-    // Hypothetical edge case: a node ID that contains a colon.
-    // Defensive — the cache should never emit this, but the
-    // wrapper must round-trip it cleanly if it does.
-    const parsed = vnodeSchema.parse("aabb:cc:ipv6-style-node");
-    expect(parsed).toEqual({ hash: "aabb:cc", ownerId: "ipv6-style-node" });
+  it("keeps colons that belong to the node ID", () => {
+    expect(vnodeSchema.parse("0018e9cedb208d91:rack:7:node-2")).toEqual({
+      hash: "0018e9cedb208d91",
+      ownerId: "rack:7:node-2",
+    });
   });
 
-  it("rejects vnode strings missing a colon entirely", () => {
-    const result = vnodeSchema.safeParse("malformed");
-    expect(result.success).toBe(false);
-  });
-});
-
-describe("clusterRingSchema (full response shape)", () => {
-  it("parses count + vnodes array of strings into typed shape", () => {
-    const fixture = {
-      count: 3,
-      vnodes: ["aaa:node-1", "bbb:node-2", "ccc:node-3"],
-    };
-    const parsed = clusterRingSchema.parse(fixture);
-    expect(parsed.count).toBe(3);
-    expect(parsed.vnodes).toHaveLength(3);
-    expect(parsed.vnodes[0]).toEqual({ hash: "aaa", ownerId: "node-1" });
+  it("rejects an entry without a hash", () => {
+    expect(vnodeSchema.safeParse("malformed").success).toBe(false);
+    expect(vnodeSchema.safeParse("xyz:node-1").success).toBe(false);
   });
 });
 
-describe("heartbeatSchema (matches DistHeartbeatMetrics wire shape)", () => {
-  it("accepts the exact keys the cache emits today", () => {
-    const fixture = {
-      heartbeatSuccess: 1234,
-      heartbeatFailure: 5,
+describe("clusterRingSchema", () => {
+  it("parses the vnode list", () => {
+    const parsed = clusterRingSchema.parse({
+      count: 2,
+      vnodes: ["0018e9cedb208d91:node-2", "01170c8bc46262a4:node-4"],
+    });
+    expect(parsed.count).toBe(2);
+    expect(parsed.vnodes[1]).toEqual({
+      hash: "01170c8bc46262a4",
+      ownerId: "node-4",
+    });
+  });
+});
+
+describe("heartbeatSchema", () => {
+  it("parses the counters", () => {
+    const parsed = heartbeatSchema.parse({
+      heartbeatSuccess: 1624,
+      heartbeatFailure: 0,
       nodesRemoved: 0,
-      readPrimaryPromote: 2,
-    };
-    const parsed = heartbeatSchema.parse(fixture);
-    expect(parsed.heartbeatSuccess).toBe(1234);
-    expect(parsed.heartbeatFailure).toBe(5);
+      readPrimaryPromote: 0,
+    });
+    expect(parsed.heartbeatSuccess).toBe(1624);
   });
 
-  it("permits unknown extra keys (passthrough — cache may grow the map)", () => {
-    const fixture = { heartbeatSuccess: 100, futureMetric: "bar" };
-    const parsed = heartbeatSchema.parse(fixture);
-    expect(parsed.heartbeatSuccess).toBe(100);
-    // Extra key survives parse without erroring.
-    expect((parsed as Record<string, unknown>)["futureMetric"]).toBe("bar");
+  it("accepts an empty object, which a non-distributed backend returns", () => {
+    expect(heartbeatSchema.parse({})).toEqual({});
   });
 
-  it("rejects negative counts (counters are nonnegative)", () => {
-    const result = heartbeatSchema.safeParse({ heartbeatSuccess: -1 });
-    expect(result.success).toBe(false);
+  it("rejects a negative counter", () => {
+    expect(heartbeatSchema.safeParse({ heartbeatSuccess: -1 }).success).toBe(
+      false,
+    );
+  });
+});
+
+describe("fetchMgmt", () => {
+  const fetchMock = vi.fn();
+
+  afterEach(() => {
+    vi.unstubAllGlobals();
+    fetchMock.mockReset();
   });
 
-  it("accepts an empty object (cache returns nil when backend isn't DistMemory)", () => {
-    const parsed = heartbeatSchema.parse({});
-    expect(parsed).toEqual({});
+  async function failure(response: Response) {
+    vi.stubGlobal("fetch", fetchMock);
+    fetchMock.mockResolvedValueOnce(response);
+    return fetchMgmt("default", "config", heartbeatSchema).then(
+      () => {
+        throw new Error("expected a rejection");
+      },
+      (err: Error & { status?: number; code?: string }) => err,
+    );
+  }
+
+  it("reports the message of an error body that has no code", async () => {
+    const err = await failure(
+      Response.json(
+        { error: "distributed backend unsupported" },
+        { status: 404 },
+      ),
+    );
+    expect(err.message).toBe("distributed backend unsupported");
+    expect(err.status).toBe(404);
+  });
+
+  it("keeps the code when the body has one", async () => {
+    const err = await failure(
+      Response.json(
+        { error: "no active cluster session", code: "UNAUTHORIZED" },
+        { status: 401 },
+      ),
+    );
+    expect(err.message).toBe("no active cluster session");
+    expect(err.code).toBe("UNAUTHORIZED");
+  });
+
+  it("reports a plain-text error body", async () => {
+    const err = await failure(new Response("Unauthorized", { status: 401 }));
+    expect(err.message).toBe("Unauthorized");
+    expect(err.status).toBe(401);
+  });
+
+  it("falls back to the status when the body is empty", async () => {
+    const err = await failure(new Response(null, { status: 503 }));
+    expect(err.message).toBe("HTTP 503");
+  });
+
+  it("names the route when the answer does not match the schema", async () => {
+    vi.stubGlobal("fetch", fetchMock);
+    fetchMock.mockResolvedValueOnce(Response.json({ heartbeatSuccess: "x" }));
+    await expect(
+      fetchMgmt("default", "cluster/heartbeat", heartbeatSchema),
+    ).rejects.toThrow(/cluster\/heartbeat/);
   });
 });

@@ -2,21 +2,8 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { ClusterLoaderError } from "./loader";
 import type { Cluster } from "./types";
 
-/**
- * Pins the Phase C2 live-reload registry behavior:
- *
- *   - successful reload swaps the registry atomically
- *   - failed reload (bad YAML, missing file) keeps the previous map
- *     and logs to stderr — never crashes
- *   - getter calls always read the latest reference
- *
- * Tests don't drive the real `fs.watchFile` poller; that's an OS-
- * level integration concern. Instead we mock `loadClusters` so each
- * test scripts what the loader returns (or throws), then drives a
- * reload through the `__test_reloadFromPath` seam — which feeds
- * the same code path a real watcher would. Hermetic, deterministic,
- * no temp files, no sleeps.
- */
+// Reloads are driven through `__test_reloadFromPath` with `loadClusters`
+// mocked, so no file is watched and no test waits on a timer.
 
 vi.mock("./loader", async () => {
   const actual = await vi.importActual<typeof import("./loader")>("./loader");
@@ -34,7 +21,7 @@ vi.mock("@/env/server", () => ({
   },
 }));
 
-// Stub out the real watcher so the test doesn't bind a poller.
+// No real file watcher.
 vi.mock("node:fs", async () => {
   const actual = await vi.importActual<typeof import("node:fs")>("node:fs");
   return { ...actual, watchFile: vi.fn(), unwatchFile: vi.fn() };
@@ -79,14 +66,12 @@ describe("registry — initial load + atomic swap on reload", () => {
   });
 
   it("reload swaps the registry to the new state atomically", async () => {
-    // Initial load returns 1 cluster.
     vi.mocked(loadClusters).mockReturnValueOnce({ default: clusterA });
     vi.resetModules();
     const mod = await import("./registry");
     expect(mod.listClusters()).toHaveLength(1);
 
-    // Operator edits clusters.yaml — the next loadClusters call
-    // returns 2 clusters.
+    // The file now defines two clusters.
     vi.mocked(loadClusters).mockReturnValueOnce({
       default: clusterA,
       "prod-eu": clusterB,
@@ -182,8 +167,7 @@ describe("registry — bad-input handling on reload", () => {
   });
 
   it("keeps the previous registry on a non-ClusterLoaderError throw", async () => {
-    // Unrelated error class — defensive: any throw from loadClusters
-    // must keep the previous registry, not just the typed one.
+    // Any error keeps the previous registry, not only the loader's own.
     vi.mocked(loadClusters).mockReturnValueOnce({ default: clusterA });
     vi.resetModules();
     const mod = await import("./registry");

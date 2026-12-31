@@ -2,232 +2,196 @@
 
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
-import {
-  Table,
-  TableBody,
-  TableCell,
-  TableHead,
-  TableHeader,
-  TableRow,
-} from "@/components/ui/table";
-import { cn } from "@/lib/utils";
+import { formatCount } from "@/lib/format";
 import { useState } from "react";
 import { ArrowDown, ArrowUp, ChevronLeft, ChevronRight } from "lucide-react";
 import {
   type ColumnDef,
-  flexRender,
-  getCoreRowModel,
-  getFilteredRowModel,
-  getPaginationRowModel,
-  getSortedRowModel,
+  columnFilteringFeature,
+  createFilteredRowModel,
+  createPaginatedRowModel,
+  createSortedRowModel,
+  filterFns,
+  globalFilteringFeature,
+  type RowData,
+  rowPaginationFeature,
+  rowSortingFeature,
+  sortFns,
   type SortingState,
-  useReactTable,
+  tableFeatures,
+  useTable,
 } from "@tanstack/react-table";
 
-/**
- * Thin wrapper around `@tanstack/react-table` v8 with the
- * three features the bulk-results surface actually needs:
- *
- *   - column-header sorting (asc / desc / unsorted toggle)
- *   - global text filter across all columns (single textbox)
- *   - paginated rendering at 50 rows / page (DOM weight cap)
- *
- * Anything fancier (column resizing, row selection, sticky
- * headers) is deliberately out of scope. Bulk results are
- * read-mostly tables operators scan and download — they're
- * not a primary interaction surface.
- *
- * The `globalFilter` input is uncontrolled-by-default; a
- * caller wanting to drive filter state from outside (e.g.,
- * a "Show only failed rows" checkbox) can pass `filter` +
- * `onFilterChange`.
- */
+// Declared once at module scope: TanStack Table derives its types from it,
+// and a new object on every render would rebuild the table.
+const features = tableFeatures({
+  rowSortingFeature,
+  // Global filtering is built on column filtering and needs it registered.
+  columnFilteringFeature,
+  globalFilteringFeature,
+  rowPaginationFeature,
+  sortedRowModel: createSortedRowModel(),
+  filteredRowModel: createFilteredRowModel(),
+  paginatedRowModel: createPaginatedRowModel(),
+  sortFns,
+  filterFns,
+});
 
-export interface DataTableProps<TData, TValue> {
-  columns: ColumnDef<TData, TValue>[];
-  data: TData[];
-  /** Placeholder text for the global filter input. */
-  filterPlaceholder?: string;
-  /**
-   * `true` (default) renders the filter input above the table.
-   * Pass `false` for tables short enough that filter chrome is
-   * noise.
-   */
-  showFilter?: boolean;
-  /** Empty-state copy when `data.length === 0`. */
-  emptyState?: string;
-}
+export type DataTableColumn<TData extends RowData> = ColumnDef<
+  typeof features,
+  TData
+>;
 
-export function DataTable<TData, TValue>({
+const PAGE_SIZE = 50;
+
+/** A sortable, filterable table that pages through its rows in the browser. */
+export function DataTable<TData extends RowData>({
+  caption,
   columns,
   data,
-  filterPlaceholder = "Filter rows…",
-  showFilter = true,
-  emptyState = "No rows.",
-}: DataTableProps<TData, TValue>) {
+  filterLabel = "Filter rows",
+}: {
+  /** Names the table for assistive technology. */
+  caption: string;
+  columns: DataTableColumn<TData>[];
+  data: TData[];
+  filterLabel?: string;
+}) {
   const [sorting, setSorting] = useState<SortingState>([]);
   const [globalFilter, setGlobalFilter] = useState("");
 
-  // `useReactTable()` returns getter closures (`table.getRowModel()`,
-  // `cell.getContext()`, etc.) that recompute on every call.
-  // Memoizing them across renders would produce stale UI, so React
-  // Compiler skips this component — the correct behavior, which the
-  // `react-hooks/incompatible-library` rule surfaces as a warning.
-  //
-  // The skip is acknowledged and accepted: tables are paginated at
-  // 50 rows, so a full re-render per state change is cheap, and the
-  // only alternative is dropping TanStack Table. Silencing the rule
-  // here (a `"use no memo"` directive does not quiet it) keeps
-  // `eslint .` warning-free without changing runtime behavior.
-  // Revisit once TanStack Table ships a compiler-friendly API
-  // (TanStack/table#5567).
-  // eslint-disable-next-line react-hooks/incompatible-library
-  const table = useReactTable({
+  const table = useTable({
+    features,
     data,
     columns,
     state: { sorting, globalFilter },
     onSortingChange: setSorting,
     onGlobalFilterChange: setGlobalFilter,
-    getCoreRowModel: getCoreRowModel(),
-    getSortedRowModel: getSortedRowModel(),
-    getFilteredRowModel: getFilteredRowModel(),
-    getPaginationRowModel: getPaginationRowModel(),
-    initialState: { pagination: { pageSize: 50 } },
+    initialState: { pagination: { pageIndex: 0, pageSize: PAGE_SIZE } },
   });
 
+  const rows = table.getRowModel().rows;
+  const matching = table.getFilteredRowModel().rows.length;
+
   return (
-    <div className="space-y-3">
-      {showFilter && data.length > 0 && (
+    <div>
+      <div className="flex flex-wrap items-center justify-between gap-3 border-b p-3 sm:px-5">
         <Input
-          aria-label="Filter table rows"
-          placeholder={filterPlaceholder}
+          aria-label={filterLabel}
+          placeholder={filterLabel}
           value={globalFilter}
-          onChange={(e) => setGlobalFilter(e.target.value)}
-          className="max-w-sm"
+          onChange={(event) => setGlobalFilter(event.target.value)}
+          className="max-w-64"
         />
-      )}
-      <div className="border-border/50 rounded-md border">
-        <Table>
-          <TableHeader>
-            {table.getHeaderGroups().map((headerGroup) => (
-              <TableRow key={headerGroup.id}>
-                {headerGroup.headers.map((header) => {
-                  const sortable = header.column.getCanSort();
-                  const sorted = header.column.getIsSorted();
-                  return (
-                    <TableHead key={header.id}>
-                      {sortable ? (
-                        <button
-                          type="button"
-                          onClick={header.column.getToggleSortingHandler()}
-                          className={cn(
-                            "hover:text-foreground inline-flex items-center gap-1.5 text-left text-xs font-medium tracking-wide uppercase transition-colors",
-                            sorted
-                              ? "text-foreground"
-                              : "text-muted-foreground",
-                          )}
-                        >
-                          {flexRender(
-                            header.column.columnDef.header,
-                            header.getContext(),
-                          )}
-                          {sorted === "asc" && (
-                            <ArrowUp
-                              aria-hidden
-                              className="h-3 w-3"
-                            />
-                          )}
-                          {sorted === "desc" && (
-                            <ArrowDown
-                              aria-hidden
-                              className="h-3 w-3"
-                            />
-                          )}
-                        </button>
-                      ) : (
-                        flexRender(
-                          header.column.columnDef.header,
-                          header.getContext(),
-                        )
-                      )}
-                    </TableHead>
-                  );
-                })}
-              </TableRow>
-            ))}
-          </TableHeader>
-          <TableBody>
-            {table.getRowModel().rows.length === 0 ? (
-              <TableRow>
-                <TableCell
-                  colSpan={columns.length}
-                  className="text-muted-foreground py-6 text-center text-sm"
-                >
-                  {emptyState}
-                </TableCell>
-              </TableRow>
-            ) : (
-              table.getRowModel().rows.map((row) => (
-                <TableRow key={row.id}>
-                  {row.getVisibleCells().map((cell) => (
-                    <TableCell key={cell.id}>
-                      {flexRender(
-                        cell.column.columnDef.cell,
-                        cell.getContext(),
-                      )}
-                    </TableCell>
-                  ))}
-                </TableRow>
-              ))
-            )}
-          </TableBody>
-        </Table>
-      </div>
-      {table.getPageCount() > 1 && (
-        <div className="text-muted-foreground flex items-center justify-between gap-3 text-xs">
-          <p>
-            Page{" "}
-            <span className="text-foreground font-mono">
-              {table.getState().pagination.pageIndex + 1}
-            </span>{" "}
-            of{" "}
-            <span className="text-foreground font-mono">
-              {table.getPageCount()}
-            </span>{" "}
-            ·{" "}
-            <span className="text-foreground font-mono">
-              {table.getFilteredRowModel().rows.length}
-            </span>{" "}
-            rows
-          </p>
-          <div className="flex gap-1.5">
+        {table.getPageCount() > 1 ? (
+          <div className="flex items-center gap-2">
+            <p className="text-muted-foreground tabular text-[0.8125rem]">
+              Page {table.state.pagination.pageIndex + 1} of{" "}
+              {table.getPageCount()}, {formatCount(matching)} rows
+            </p>
             <Button
               variant="outline"
-              size="sm"
+              size="icon-sm"
               onClick={() => table.previousPage()}
               disabled={!table.getCanPreviousPage()}
               aria-label="Previous page"
             >
-              <ChevronLeft
-                aria-hidden
-                className="h-3.5 w-3.5"
-              />
+              <ChevronLeft aria-hidden />
             </Button>
             <Button
               variant="outline"
-              size="sm"
+              size="icon-sm"
               onClick={() => table.nextPage()}
               disabled={!table.getCanNextPage()}
               aria-label="Next page"
             >
-              <ChevronRight
-                aria-hidden
-                className="h-3.5 w-3.5"
-              />
+              <ChevronRight aria-hidden />
             </Button>
           </div>
-        </div>
-      )}
+        ) : null}
+      </div>
+
+      <div className="overflow-x-auto">
+        <table className="w-full border-collapse">
+          <caption className="sr-only">{caption}</caption>
+          <thead>
+            {table.getHeaderGroups().map((headerGroup) => (
+              <tr
+                key={headerGroup.id}
+                className="border-b text-left text-[0.8125rem]"
+              >
+                {headerGroup.headers.map((header) => {
+                  const sorted = header.column.getIsSorted();
+                  return (
+                    <th
+                      key={header.id}
+                      aria-sort={
+                        sorted === "asc"
+                          ? "ascending"
+                          : sorted === "desc"
+                            ? "descending"
+                            : undefined
+                      }
+                      className="text-muted-foreground px-3 py-2 font-normal first:pl-4 last:pr-4 sm:first:pl-5 sm:last:pr-5"
+                    >
+                      {header.column.getCanSort() ? (
+                        <button
+                          type="button"
+                          onClick={header.column.getToggleSortingHandler()}
+                          className="hover:text-foreground inline-flex items-center gap-1 rounded-sm"
+                        >
+                          <table.FlexRender header={header} />
+                          {sorted === "asc" ? (
+                            <ArrowUp
+                              aria-hidden
+                              className="size-3.5"
+                            />
+                          ) : sorted === "desc" ? (
+                            <ArrowDown
+                              aria-hidden
+                              className="size-3.5"
+                            />
+                          ) : null}
+                        </button>
+                      ) : (
+                        <table.FlexRender header={header} />
+                      )}
+                    </th>
+                  );
+                })}
+              </tr>
+            ))}
+          </thead>
+          <tbody>
+            {rows.length === 0 ? (
+              <tr>
+                <td
+                  colSpan={columns.length}
+                  className="text-muted-foreground px-5 py-6"
+                >
+                  No row matches the filter.
+                </td>
+              </tr>
+            ) : (
+              rows.map((row) => (
+                <tr
+                  key={row.id}
+                  className="border-b last:border-b-0"
+                >
+                  {row.getAllCells().map((cell) => (
+                    <td
+                      key={cell.id}
+                      className="px-3 py-2 align-top first:pl-4 last:pr-4 sm:first:pl-5 sm:last:pr-5"
+                    >
+                      <table.FlexRender cell={cell} />
+                    </td>
+                  ))}
+                </tr>
+              ))
+            )}
+          </tbody>
+        </table>
+      </div>
     </div>
   );
 }

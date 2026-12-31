@@ -1,17 +1,11 @@
 import { describe, expect, it } from "vitest";
 import {
+  apiPath,
   deleteResponseSchema,
   itemEnvelopeSchema,
   ownersResponseSchema,
   putResponseSchema,
 } from "./keys";
-
-/**
- * Schema fixtures for the single-key API. The shapes here
- * mirror what `cmd/hypercache-server/openapi.yaml` documents
- * — when the cache changes a wire shape, these tests fail
- * loudly and the wrapper updates explicitly.
- */
 
 describe("itemEnvelopeSchema", () => {
   it("accepts a fully-populated envelope", () => {
@@ -103,5 +97,13 @@ describe("ownersResponseSchema", () => {
         node: "a",
       }),
     ).toBeTruthy();
+  });
+});
+
+describe("apiPath", () => {
+  it("encodes a key as one segment", () => {
+    expect(apiPath("default", "v1", "cache", "a:/b?c#d 50%")).toBe(
+      "/api/clusters/default/api/v1/cache/a%3A%2Fb%3Fc%23d%2050%25",
+    );
   });
 });

@@ -1,10 +1,8 @@
-import { redirect } from "next/navigation";
+import type { Metadata } from "next";
+import { ClusterOverview } from "./_components/cluster-overview";
 
-/**
- * Root of the (app) group redirects to /topology — that's the
- * only Phase A surface. Server Component to avoid a flash of
- * blank page during the client-side router push.
- */
-export default function AppIndex() {
-  redirect("/topology");
+export const metadata: Metadata = { title: "Cluster" };
+
+export default function ClusterPage() {
+  return <ClusterOverview />;
 }

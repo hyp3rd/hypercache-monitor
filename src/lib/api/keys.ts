@@ -1,26 +1,9 @@
+import { withBasePath } from "@/lib/url/base-path";
 import { z } from "zod";
+import { readApiError } from "./errors";
 
-/**
- * Hand-written zod-typed wrapper for the HyperCache **client
- * API** (port 8080) single-key endpoints. Mirrors the shapes
- * documented in `cmd/hypercache-server/openapi.yaml` from the
- * cache repo:
- *
- *   GET  /v1/cache/{key}     (Accept: application/json) → ItemEnvelope
- *   HEAD /v1/cache/{key}                                → metadata in headers
- *   PUT  /v1/cache/{key}     (?ttl=Go-duration)         → PutResponse
- *   DEL  /v1/cache/{key}                                → DeleteResponse
- *   GET  /v1/owners/{key}                               → OwnersResponse
- *
- * The generated Hey API client (`src/lib/api/generated/`)
- * also covers these, but the wrapper here keeps the call-site
- * shape consistent with `mgmt.ts` (zod parse on read; typed
- * errors with a `code` discriminator). Bulk operations
- * (Phase B3) will use the generated client where typed batch
- * shapes pay off.
- */
-
-// ---- Schemas ---------------------------------------------------------
+// The client API's single-key routes. Shapes follow the cache's
+// `cmd/hypercache-server/openapi.yaml`.
 
 export const itemEnvelopeSchema = z.object({
   key: z.string(),
@@ -61,134 +44,63 @@ export const ownersResponseSchema = z.object({
 });
 export type OwnersResponse = z.infer<typeof ownersResponseSchema>;
 
-const errorEnvelopeSchema = z.object({ error: z.string(), code: z.string() });
-
-// ---- Errors ----------------------------------------------------------
-
 /**
- * Rich error type so call sites can branch on `code`
- * (`NOT_FOUND`, `UNAUTHORIZED`, `DRAINING`, …) without
- * regex-matching messages. Mirrors the cache's
- * `ErrorResponse` shape from the OpenAPI spec.
+ * Path of a client API route behind this app's proxy. Every segment is
+ * encoded on its own, so a key may hold any character.
  */
-export class CacheApiError extends Error {
-  status: number;
-  code: string;
-  constructor(status: number, code: string, message: string) {
-    super(message);
-    this.name = "CacheApiError";
-    this.status = status;
-    this.code = code;
-  }
-}
-
-async function readError(response: Response): Promise<CacheApiError> {
-  const body = await response.json().catch(() => ({}));
-  const env = errorEnvelopeSchema.safeParse(body);
-  if (env.success) {
-    return new CacheApiError(response.status, env.data.code, env.data.error);
-  }
-  return new CacheApiError(
-    response.status,
-    "UNKNOWN",
-    `HTTP ${response.status}`,
+export function apiPath(clusterId: string, ...segments: string[]): string {
+  const tail = segments.map(encodeURIComponent).join("/");
+  return withBasePath(
+    `/api/clusters/${encodeURIComponent(clusterId)}/api/${tail}`,
   );
 }
 
-// ---- Helpers ---------------------------------------------------------
-
-export function apiPath(clusterId: string, ...segments: string[]): string {
-  const encodedCluster = encodeURIComponent(clusterId);
-  const tail = segments.map((s) => encodeURIComponent(s)).join("/");
-  return `/api/clusters/${encodedCluster}/api/${tail}`;
-}
-
-const baseFetchInit: RequestInit = {
+const sameOrigin: RequestInit = {
   credentials: "same-origin",
   cache: "no-store",
 };
 
-// ---- API ------------------------------------------------------------
-
-/**
- * Fetch one key with the JSON envelope. Returns `null` on
- * 404 (idiomatic for "key not found"); throws CacheApiError
- * for every other failure so React Query's error boundary
- * can branch.
- */
+/** Reads one item with its metadata, or null when the key does not exist. */
 export async function fetchKey(
   clusterId: string,
   key: string,
+  init?: RequestInit,
 ): Promise<ItemEnvelope | null> {
   const response = await fetch(apiPath(clusterId, "v1", "cache", key), {
-    ...baseFetchInit,
+    ...init,
+    ...sameOrigin,
     headers: { accept: "application/json" },
   });
 
   if (response.status === 404) return null;
-  if (!response.ok) throw await readError(response);
+  if (!response.ok) throw await readApiError(response);
 
   return itemEnvelopeSchema.parse(await response.json());
 }
 
-/**
- * HEAD /v1/cache/{key} — checks existence + reads metadata
- * via X-Cache-* response headers. Returns the parsed shape
- * on 200, null on 404. Cheap "does this key exist?" query.
- */
-export async function headKey(
-  clusterId: string,
-  key: string,
-): Promise<{ version: number; owners: string[]; ttlMs?: number } | null> {
-  const response = await fetch(apiPath(clusterId, "v1", "cache", key), {
-    ...baseFetchInit,
-    method: "HEAD",
-  });
-
-  if (response.status === 404) return null;
-  if (!response.ok) throw await readError(response);
-
-  const owners =
-    response.headers.get("x-cache-owners")?.split(",").filter(Boolean) ?? [];
-  const versionHdr = response.headers.get("x-cache-version");
-  const ttlHdr = response.headers.get("x-cache-ttl-ms");
-
-  return {
-    version: versionHdr ? Number(versionHdr) : 0,
-    owners,
-    ...(ttlHdr ? { ttlMs: Number(ttlHdr) } : {}),
-  };
-}
-
-/**
- * Resolve ring owners for any key — even keys that have never
- * been written. Pure visibility endpoint, no cache state read.
- */
+/** Asks which nodes own a key, whether or not the key exists. */
 export async function fetchOwners(
   clusterId: string,
   key: string,
+  init?: RequestInit,
 ): Promise<OwnersResponse> {
   const response = await fetch(apiPath(clusterId, "v1", "owners", key), {
-    ...baseFetchInit,
+    ...init,
+    ...sameOrigin,
     headers: { accept: "application/json" },
   });
 
-  if (!response.ok) throw await readError(response);
+  if (!response.ok) throw await readApiError(response);
 
   return ownersResponseSchema.parse(await response.json());
 }
 
-/**
- * Store a value. The body is sent as raw bytes (the cache
- * stores it as `[]byte`), so callers pass either a string
- * (UTF-8 text) or an ArrayBuffer / Blob (binary). TTL is
- * optional; if omitted, the value never expires.
- */
 export interface PutKeyArgs {
   clusterId: string;
   key: string;
   body: string | Blob | ArrayBuffer;
-  ttl?: string; // Go duration: "30s", "5m", "2h"
+  /** A Go duration such as `30s`, `5m` or `2h`. Empty stores without expiry. */
+  ttl?: string;
   contentType?: string;
 }
 
@@ -199,41 +111,31 @@ export async function putKey({
   ttl,
   contentType,
 }: PutKeyArgs): Promise<PutResponse> {
-  const url = new URL(
-    apiPath(clusterId, "v1", "cache", key),
-    window.location.origin,
-  );
-  if (ttl !== undefined && ttl !== "") {
-    url.searchParams.set("ttl", ttl);
-  }
+  const path = apiPath(clusterId, "v1", "cache", key);
+  const query = ttl ? `?${new URLSearchParams({ ttl })}` : "";
 
-  const response = await fetch(url.toString(), {
-    ...baseFetchInit,
+  const response = await fetch(path + query, {
+    ...sameOrigin,
     method: "PUT",
     headers: { "content-type": contentType ?? "application/octet-stream" },
     body,
   });
 
-  if (!response.ok) throw await readError(response);
+  if (!response.ok) throw await readApiError(response);
 
   return putResponseSchema.parse(await response.json());
 }
 
-/**
- * Delete a key. Idempotent — deleting a missing key returns
- * 200 with `deleted: true`. The owners list reflects where
- * the key would live, useful for follow-up verification.
- */
 export async function deleteKey(
   clusterId: string,
   key: string,
 ): Promise<DeleteResponse> {
   const response = await fetch(apiPath(clusterId, "v1", "cache", key), {
-    ...baseFetchInit,
+    ...sameOrigin,
     method: "DELETE",
   });
 
-  if (!response.ok) throw await readError(response);
+  if (!response.ok) throw await readApiError(response);
 
   return deleteResponseSchema.parse(await response.json());
 }

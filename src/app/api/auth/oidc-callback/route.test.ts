@@ -1,29 +1,13 @@
 import { NextRequest } from "next/server";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
-/**
- * Pins the Phase C OIDC post-callback handler:
- *
- *   302 → /topology — happy path: auth.js session has accessToken,
- *         /v1/me succeeds, iron-session sealed with `source: "oidc"`.
- *   302 → /login — no auth.js session (operator deep-linked or
- *         the IdP roundtrip aborted before auth.js sealed its cookie).
- *   401 — cluster's /v1/me rejects the token (signature/aud failure).
- *   403 — cluster's /v1/me 403s (token has no read scope here).
- *   502 — upstream transport failure or non-JSON body.
- *   400 — invalid `?cluster=` query (regex mismatch) or unknown id.
- *   404 — OIDC env not configured (handler is mounted but inactive).
- *
- * Mocks `auth()` for the auth.js session, `getSession` for iron-
- * session, and `getCluster` for the registry. The fetch mock
- * returns the cache's /v1/me probe response.
- */
+// auth.js, the session and the cluster registry are mocked; `fetch` plays
+// the cluster's `/v1/me`.
 
 const VALID_SECRET = "x".repeat(48); // satisfies min(32) — generated value-shape, not a real secret
 
-// Stub OIDC env so isOIDCEnabled is true at module-load time.
-// We do this BEFORE importing the route module, since `serverEnv`
-// evaluates at top level.
+// OIDC has to be on before the route is imported, because the
+// environment is read at import.
 delete process.env.AUTH_OIDC_ISSUER;
 delete process.env.AUTH_OIDC_CLIENT_ID;
 delete process.env.AUTH_OIDC_CLIENT_SECRET;
@@ -100,8 +84,8 @@ beforeEach(() => {
   vi.mocked(getCluster).mockReturnValue(fakeCluster);
 });
 
-describe("GET /api/auth/oidc-callback (Phase C)", () => {
-  it("seals iron-session with source: 'oidc' and redirects to /topology on happy path", async () => {
+describe("GET /api/auth/oidc-callback", () => {
+  it("seals iron-session with source: 'oidc' and redirects to the cluster screen on happy path", async () => {
     vi.mocked(auth).mockResolvedValueOnce({
       accessToken: "idp-issued-jwt",
     } as never);
@@ -117,14 +101,10 @@ describe("GET /api/auth/oidc-callback (Phase C)", () => {
     const res = await GET(makeReq("cluster=default"));
 
     expect(res.status).toBe(307); // NextResponse.redirect default
-    expect(res.headers.get("location")).toBe("http://localhost:3000/topology");
-    // Sealed shape — identity + scopes from /v1/me, source marker
-    // for the logout path to detect OIDC sessions.
+    expect(res.headers.get("location")).toBe("http://localhost:3000/");
     expect(session.activeClusterId).toBe("default");
-    // For OIDC-sourced bindings the access token is NOT stored in
-    // iron-session — it can blow past the 4 KiB browser cookie
-    // limit. The proxy reads the live token via the activeSession
-    // bridge, which calls auth.js for the current accessToken.
+    // No token is stored: `activeSession` reads the current one from
+    // auth.js.
     expect(session.sessions?.["default"]).toEqual({
       token: "",
       identity: "alice@example.com",
@@ -231,19 +211,9 @@ describe("GET /api/auth/oidc-callback (Phase C)", () => {
   });
 
   it("binds iron-session to the redirect response so Set-Cookie survives the redirect", async () => {
-    // Regression guard for the bug we hit on the OIDC docker stack:
-    // calling `getSession()` (cookieStore overload) and then
-    // returning `NextResponse.redirect(...)` silently dropped the
-    // iron-session Set-Cookie header in Next.js 16, because the
-    // cookies-set-via-next/headers auto-merge doesn't propagate onto
-    // a freshly-constructed redirect response. The proxy on the next
-    // request saw an empty session and bounced operators to /login.
-    //
-    // The route must call `getSessionFor(req, res)` with the
-    // already-constructed redirect response so iron-session writes
-    // Set-Cookie directly onto it. This test asserts that contract:
-    // getSessionFor is called with the response that's actually
-    // returned, NOT with a separate cookie store.
+    // A cookie set through `cookies()` does not reach a redirect response
+    // the route builds itself. The session must be bound to the response
+    // that is returned.
     vi.mocked(auth).mockResolvedValueOnce({ accessToken: "idp-jwt" } as never);
     const session = makeSession({});
     vi.mocked(getSessionFor).mockResolvedValueOnce(session as never);
@@ -256,8 +226,6 @@ describe("GET /api/auth/oidc-callback (Phase C)", () => {
 
     const res = await GET(makeReq("cluster=default"));
 
-    // The second arg to getSessionFor must be the same response we
-    // return — that's what makes Set-Cookie reach the browser.
     expect(getSessionFor).toHaveBeenCalledOnce();
     const [, passedResponse] = vi.mocked(getSessionFor).mock.calls[0] ?? [];
     expect(passedResponse).toBe(res);

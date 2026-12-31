@@ -3,52 +3,38 @@ import { Toaster } from "@/components/ui/sonner";
 import { QueryProvider } from "@/lib/query/provider";
 import { cn } from "@/lib/utils";
 import type { Metadata, Viewport } from "next";
-import { Roboto, Roboto_Mono, Roboto_Slab } from "next/font/google";
+import {
+  Atkinson_Hyperlegible_Mono,
+  Atkinson_Hyperlegible_Next,
+} from "next/font/google";
 import "./globals.css";
 
-// Self-host the Roboto family via next/font/google. Subset to
-// latin so the bundle stays small. Weights are listed
-// explicitly — works whether or not the source is a variable
-// font, and gives reviewers a clear answer to "which weights
-// are available."
-//
-//   Roboto       → --font-sans  → body, UI, table data
-//   Roboto Slab  → --font-serif → headings (h1-h6) via globals.css
-//   Roboto Mono  → --font-mono  → IDs, hashes, addresses, counters
-//
-// `display: "swap"` shows the system fallback during font load
-// instead of holding the page invisible — better LCP.
-const sans = Roboto({
+// Atkinson Hyperlegible keeps 0/O and 1/l/I apart, which matters on screens
+// full of keys, hashes and node IDs.
+const sans = Atkinson_Hyperlegible_Next({
   subsets: ["latin"],
-  weight: ["300", "400", "500", "700"],
-  variable: "--font-sans",
+  variable: "--font-atkinson",
   display: "swap",
+  // Next has no metrics to size a fallback face for this family.
+  adjustFontFallback: false,
 });
 
-const slab = Roboto_Slab({
+const mono = Atkinson_Hyperlegible_Mono({
   subsets: ["latin"],
-  weight: ["400", "500", "600", "700", "800"],
-  variable: "--font-serif",
+  variable: "--font-atkinson-mono",
   display: "swap",
-});
-
-const mono = Roboto_Mono({
-  subsets: ["latin"],
-  weight: ["400", "500", "600", "700"],
-  variable: "--font-mono",
-  display: "swap",
+  adjustFontFallback: false,
 });
 
 export const metadata: Metadata = {
-  title: { default: "HyperCache Monitor", template: "%s · HyperCache Monitor" },
-  description:
-    "Operator control panel for HyperCache distributed cache clusters.",
+  title: { default: "HyperCache Monitor", template: "%s | HyperCache Monitor" },
+  description: "Operations console for HyperCache clusters.",
 };
 
 export const viewport: Viewport = {
   themeColor: [
-    { media: "(prefers-color-scheme: light)", color: "white" },
-    { media: "(prefers-color-scheme: dark)", color: "black" },
+    { media: "(prefers-color-scheme: light)", color: "#f4f5f7" },
+    { media: "(prefers-color-scheme: dark)", color: "#0e1013" },
   ],
 };
 
@@ -56,12 +42,13 @@ export default function RootLayout({
   children,
 }: Readonly<{ children: React.ReactNode }>) {
   return (
+    // next-themes sets the theme class on <html> before hydration.
     <html
       lang="en"
       suppressHydrationWarning
-      className={cn(sans.variable, slab.variable, mono.variable)}
+      className={cn(sans.variable, mono.variable)}
     >
-      <body className="bg-background min-h-screen font-sans antialiased">
+      <body className="min-h-screen font-sans">
         <ThemeProvider>
           <QueryProvider>
             {children}
