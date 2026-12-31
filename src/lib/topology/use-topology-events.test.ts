@@ -5,23 +5,8 @@ import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { renderHook, act, waitFor } from "@testing-library/react";
 import { useTopologyEvents } from "./use-topology-events";
 
-/**
- * Pins the SSE consumer's contract:
- *
- *   - `members` events parse via the schema and write into the
- *     TanStack-Query cache at `queryKeys.members(clusterId)`.
- *   - `heartbeat` events do the same at `queryKeys.heartbeat(...)`.
- *   - Malformed frames (not JSON, schema-fail) drop with a
- *     console warning and do NOT crash.
- *   - `connected` flips on `open` and back on `error`.
- *   - Switching `clusterId` closes the old EventSource.
- *   - Tab visibility flips close/reopen the connection.
- *
- * Drives a hand-rolled FakeEventSource (Node has no native one),
- * passed via `eventSourceFactory` so the hook exercises real
- * code paths without a network.
- */
-
+// Node has no EventSource; the hook takes this one through
+// `eventSourceFactory`.
 class FakeEventSource implements EventTarget {
   static instances: FakeEventSource[] = [];
 
@@ -167,8 +152,8 @@ describe("useTopologyEvents", () => {
     expect(cached.members[0]?.id).toBe("n1");
   });
 
-  it("writes `heartbeat` events into queryKeys.heartbeat(clusterId)", async () => {
-    renderHook(
+  it("takes a heartbeat frame as a sign of life", async () => {
+    const { result } = renderHook(
       () =>
         useTopologyEvents("default", {
           eventSourceFactory: (u) =>
@@ -176,21 +161,17 @@ describe("useTopologyEvents", () => {
         }),
       { wrapper: makeWrapper(qc) },
     );
-
-    const hb = {
-      heartbeatSuccess: 100,
-      heartbeatFailure: 0,
-      nodesRemoved: 0,
-      readPrimaryPromote: 0,
-    };
+    expect(result.current.lastEventAt).toBeNull();
 
     act(() => {
-      FakeEventSource.instances[0]?.emit("heartbeat", JSON.stringify(hb));
+      FakeEventSource.instances[0]?.emit(
+        "heartbeat",
+        JSON.stringify({ heartbeatSuccess: 100, heartbeatFailure: 0 }),
+      );
     });
 
     await waitFor(() => {
-      const cached = qc.getQueryData(queryKeys.heartbeat("default"));
-      expect(cached).toMatchObject({ heartbeatSuccess: 100 });
+      expect(result.current.lastEventAt).toBeInstanceOf(Date);
     });
   });
 
@@ -210,7 +191,7 @@ describe("useTopologyEvents", () => {
 
     expect(qc.getQueryData(queryKeys.members("default"))).toBeUndefined();
     expect(consoleWarnSpy).toHaveBeenCalledWith(
-      expect.stringContaining("members frame is not valid JSON"),
+      expect.stringContaining("members frame is not JSON"),
       expect.anything(),
     );
   });
@@ -235,7 +216,7 @@ describe("useTopologyEvents", () => {
 
     expect(qc.getQueryData(queryKeys.members("default"))).toBeUndefined();
     expect(consoleWarnSpy).toHaveBeenCalledWith(
-      expect.stringContaining("members frame failed schema"),
+      expect.stringContaining("unexpected members frame"),
       expect.anything(),
     );
   });

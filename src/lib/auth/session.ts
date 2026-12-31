@@ -5,49 +5,18 @@ import { cookies } from "next/headers";
 import type { NextRequest, NextResponse } from "next/server";
 import "server-only";
 
-/**
- * iron-session sealed cookie carrying the operator's resolved
- * cache-API session(s). Multi-cluster ready: the same cookie
- * stores credentials for every cluster the operator has logged
- * into, keyed by clusterId. Phase A only ever populates the
- * "default" entry.
- *
- * Why iron-session and not auth.js: zero infrastructure (no DB,
- * no session store), the cookie is signed + encrypted with the
- * IRON_SESSION_SECRET, and auth.js OIDC can land in Phase C as
- * a single-file rewrite of THIS module without touching anything
- * downstream.
- *
- * What's in the cookie:
- *   - activeClusterId: which cluster the UI is currently showing
- *   - sessions[id].token: the bearer token forwarded to the cache
- *   - sessions[id].identity: human-readable label (Identity.ID
- *     from pkg/httpauth/policy.go)
- *   - sessions[id].scopes: the scopes the token carries; used to
- *     gate admin actions in the proxy
- *
- * What's NOT in the cookie:
- *   - The cache base URL (server reads from registry by clusterId)
- *   - Any refresh-token plumbing (tokens are operator-issued and
- *     don't rotate inside a session; rotation is a Phase C concern)
- */
+// The session is one iron-session cookie, encrypted and signed with
+// IRON_SESSION_SECRET; there is no session store on the server. For each
+// cluster the user has signed in to it holds a bearer token, an identity
+// and scopes, and it says which of those clusters is the active one.
+// Cluster URLs are not in it: the server looks them up in the registry.
 
 export type Scope = "read" | "write" | "admin";
 
 /**
- * SessionSource tags the origin of the bearer in
- * `ClusterSession.token`:
- *
- *   - `"static"`: operator pasted a token on the login form
- *     (Phase A/B/C1 flow). Existing sessions sealed before
- *     Phase C OIDC have no `source` field at all; logout
- *     defaults to "static" so they keep behaving identically.
- *   - `"oidc"`: token is an IdP-issued access token. Logout
- *     also signs the operator out of auth.js (clears its
- *     cookie, optionally pings the IdP's end_session_endpoint).
- *
- * Optional + back-compat default to "static" — the proxy and
- * every read path are agnostic to source; only logout cares.
+ * Where a cluster's bearer token comes from: pasted on the sign-in form
+ * ("static") or issued by the identity provider ("oidc"). A session
+ * without a source is static. Only `activeSession` and sign-out care.
  */
 export type SessionSource = "static" | "oidc";
 
@@ -63,22 +32,10 @@ export interface SessionData {
   sessions?: Record<string, ClusterSession>;
 }
 
-/**
- * `secure: true` requires HTTPS — Chrome / Firefox / Safari treat
- * a Set-Cookie carrying `Secure` over plain `http://` (other than
- * the special `localhost` case in some browsers) as MUST-DROP. The
- * earlier blanket `secure: NODE_ENV === "production"` set the flag
- * unconditionally in our docker example, where the operator-visible
- * URL is `http://localhost:3000` — so the cookie was set, never
- * stored, and the proxy bounced every navigation to /login.
- *
- * Right gate: HTTPS in the canonical URL. We look at `AUTH_URL`
- * first (set explicitly for proxied deployments per Phase C+),
- * and fall back to a conservative "NODE_ENV=production AND no
- * AUTH_URL" — that branch only triggers in a misconfigured
- * production deployment we're already shouting about in the
- * env-validator.
- */
+// Browsers drop a cookie marked Secure that arrives over plain http, and
+// the user is then sent back to sign in on every request. So the flag
+// follows the scheme of the public URL when AUTH_URL gives one, and
+// otherwise assumes https only in production.
 const cookieSecure: boolean = (() => {
   if (serverEnv.AUTH_URL !== undefined) {
     return new URL(serverEnv.AUTH_URL).protocol === "https:";
@@ -93,16 +50,14 @@ export const sessionOptions: SessionOptions = {
     httpOnly: true,
     sameSite: "lax",
     secure: cookieSecure,
-    maxAge: 60 * 60 * 8, // 8 hours; ops shifts shouldn't outlive this
+    maxAge: 60 * 60 * 8, // 8 hours
     path: "/",
   },
 };
 
 /**
- * getSession returns the (possibly empty) session for the current
- * request. Mutate the returned object to update; call `.save()`
- * when done. This wraps iron-session's `getIronSession` so call
- * sites stay clean.
+ * The session of the current request, empty when there is none. Change
+ * the returned object and call `save()` to write the cookie.
  */
 export async function getSession() {
   const cookieStore = await cookies();
@@ -110,32 +65,24 @@ export async function getSession() {
 }
 
 /**
- * getSessionFor binds iron-session to a specific Request/Response
- * pair. Use this on routes that return `NextResponse.redirect()`
- * — Next.js's auto-merge of cookies set via `cookies()` doesn't
- * always propagate onto a freshly-constructed `NextResponse`, so
- * `session.save()` here writes the `Set-Cookie` header directly
- * onto the response object the caller will return. The
- * cookieStore overload (above) is fine for routes that return
- * JSON or HTML; the response overload is the safer shape for
- * redirects.
+ * The session bound to a request and to the response that will answer it.
+ * A route that answers with `NextResponse.redirect()` needs this form: a
+ * cookie set through `cookies()` does not reliably reach a response the
+ * route constructs itself, while `save()` here writes Set-Cookie onto
+ * that response directly.
  */
 export async function getSessionFor(req: NextRequest, res: NextResponse) {
   return getIronSession<SessionData>(req, res, sessionOptions);
 }
 
 /**
- * activeSession resolves the current cluster's bound credentials,
- * or null when the operator hasn't logged into the active cluster.
- * Used by the proxy on every request — null here means 401 to the
- * browser.
+ * The credentials for the active cluster, or null when the user is not
+ * signed in to it.
  *
- * For OIDC-sourced sessions the bearer overlay-reads from auth.js
- * (see `oidcBearerOverride` below). Auth.js's jwt callback handles
- * automatic refresh against the IdP; the iron-session-stored token
- * may be stale. We use auth.js's current token when present and
- * surface a refresh-error as `null` so the proxy 401s and the
- * operator gets bounced to /login.
+ * For a session that came from the identity provider the token is read
+ * from auth.js on every call: auth.js refreshes it, and the cookie here
+ * does not hold it. When auth.js has no token, or its refresh failed, the
+ * user counts as signed out.
  */
 export async function activeSession(): Promise<{
   clusterId: string;
@@ -153,11 +100,9 @@ export async function activeSession(): Promise<{
     if (overlay !== null) {
       return { clusterId: id, session: { ...stored, token: overlay } };
     }
-    // OIDC-sourced binding but no live token from auth.js: the
-    // auth.js cookie expired or was cleared. The stored token in
-    // iron-session is intentionally empty for OIDC (see the
-    // oidc-callback handler for why), so we can't fall back to it.
-    // Treat as unauthenticated.
+    // auth.js has no token: its cookie expired or was cleared. An OIDC
+    // session keeps no token of its own to fall back on (see the
+    // oidc-callback route).
     return null;
   }
 
@@ -165,28 +110,12 @@ export async function activeSession(): Promise<{
 }
 
 /**
- * oidcBearerOverride asks auth.js for the current access_token.
- * Auth.js's jwt callback (src/lib/auth/oidc.ts) refreshes the
- * token against the IdP automatically; we just read the current
- * value here on every request.
+ * Asks auth.js for the current access token: the token, null when auth.js
+ * has no session or no token, or "refresh-failed" when its refresh
+ * against the identity provider was rejected.
  *
- * Three return shapes:
- *   - string                — the (possibly refreshed) access_token
- *   - null                  — auth.js has no session OR no
- *                             accessToken on it; fall back to the
- *                             iron-session-stored token (may be
- *                             stale; this happens for static-bearer
- *                             sessions or pre-refresh-feature seals)
- *   - "refresh-failed"      — auth.js's jwt callback flagged a
- *                             refresh failure; bounce to /login
- *
- * The dynamic import keeps this module's static dependency graph
- * free of auth.js when OIDC is disabled — `serverEnv.AUTH_OIDC_ISSUER`
- * gates whether we even try to construct the auth.js handlers.
- * Sealing iron-session for an OIDC source already requires OIDC to
- * have been enabled at the time of seal; if the operator's
- * environment changed since then this gracefully falls back to the
- * stored token.
+ * The import is dynamic so that this module does not pull in auth.js
+ * when OIDC is off.
  */
 async function oidcBearerOverride(): Promise<string | null | "refresh-failed"> {
   if (serverEnv.AUTH_OIDC_ISSUER === undefined) {

@@ -1,22 +1,15 @@
-/**
- * Server-only environment validation. Imported by API routes,
- * server components, and the iron-session config. Never imported
- * from client components — the bundler would refuse, but the
- * `import "server-only"` guard makes the failure mode loud.
- *
- * AGENTS.md §5.3 mandates zod-validated env. Raw `process.env.X`
- * scattered through the code is a forbidden pattern.
- */
+// The server's environment, validated once. Settings are read from
+// `serverEnv` and not from `process.env`, so that a missing or malformed
+// value stops the server when it starts instead of surfacing in the
+// middle of a request.
 import "server-only";
 import { z } from "zod";
 
 const schema = z
   .object({
-    // Cluster registry source. EITHER set HYPERCACHE_MONITOR_CLUSTERS
-    // to a YAML file path (multi-cluster, recommended) OR set the
-    // legacy single-cluster env vars below. The cluster loader
-    // (`src/lib/clusters/loader.ts`) enforces "at least one is
-    // configured" and prefers YAML when both are set.
+    // The clusters come from a YAML file, or from the two URL variables
+    // below for a single cluster. The loader in `src/lib/clusters`
+    // requires one of the two and prefers the file.
     HYPERCACHE_MONITOR_CLUSTERS: z
       .string()
       .optional()
@@ -25,10 +18,6 @@ const schema = z
           "When set, this overrides HYPERCACHE_API_URL/HYPERCACHE_MGMT_URL.",
       ),
 
-    // Single-cluster fallback. Optional for back-compat with Phase A
-    // / B deployments — the loader synthesizes a `default` cluster
-    // from these when HYPERCACHE_MONITOR_CLUSTERS is absent. New
-    // deployments should prefer the YAML registry.
     HYPERCACHE_API_URL: z
       .string()
       .url()
@@ -44,9 +33,7 @@ const schema = z
         "Single-cluster fallback: management HTTP base URL (e.g. http://cache:8081)",
       ),
 
-    // iron-session secret for sealing the auth cookie. Must be at
-    // least 32 chars per iron-session's own validation. Generate via
-    // `openssl rand -base64 48` and ship as a k8s secret.
+    // Seals the session cookie.
     IRON_SESSION_SECRET: z
       .string()
       .min(
@@ -54,29 +41,20 @@ const schema = z
         "IRON_SESSION_SECRET must be >=32 chars; generate with `openssl rand -base64 48`",
       ),
 
-    // Cookie name; override only when running multiple instances
-    // on the same hostname. Defaults to `hcm_session`.
+    // Change it only when several instances share one hostname.
     IRON_SESSION_COOKIE_NAME: z.string().default("hcm_session"),
 
-    // NODE_ENV is set by Next.js itself; we read it for cookie
-    // `secure: true` in production and CSRF strictness.
+    // Set by Next.js. Decides whether the session cookie is marked Secure
+    // when AUTH_URL is not set.
     NODE_ENV: z
       .enum(["development", "test", "production"])
       .default("development"),
 
-    // Phase C OIDC. When AUTH_OIDC_ISSUER + AUTH_OIDC_CLIENT_ID +
-    // AUTH_OIDC_CLIENT_SECRET + AUTH_SECRET are set, the monitor
-    // exposes a "Sign in with <provider>" button on /login that
-    // initiates the OIDC redirect flow via auth.js v5. The post-
-    // callback flow seals the operator's IdP-issued access token
-    // into the same iron-session shape as the existing static-
-    // bearer login. Single-IdP-across-all-clusters by design;
-    // per-cluster federation is a deliberate non-goal for v1.
-    //
-    // Partial config (some but not all required fields) is
-    // rejected by the superRefine below — silent partial config
-    // would render an OIDC button that 500s the moment an
-    // operator clicks it.
+    // Sign-in through an OpenID Connect provider. It is on when
+    // AUTH_OIDC_ISSUER is set, and then needs the client ID, the client
+    // secret and AUTH_SECRET as well: a partial configuration would show
+    // a sign-in button that fails when clicked, so it is rejected below.
+    // One provider serves every cluster.
     AUTH_OIDC_ISSUER: z
       .string()
       .url()
@@ -127,10 +105,8 @@ const schema = z
       ),
   })
   .superRefine((env, ctx) => {
-    // Partial OIDC config is fail-fast. Either every required field
-    // is set (OIDC enabled) or none are (OIDC disabled). The flag
-    // for "enabled" is AUTH_OIDC_ISSUER's presence; everything else
-    // becomes required when issuer is set.
+    // OIDC is on when the issuer is set, and the settings below are then
+    // required.
     if (env.AUTH_OIDC_ISSUER === undefined) {
       return;
     }
@@ -151,15 +127,10 @@ const schema = z
       }
     }
 
-    // AUTH_URL is required in production when OIDC is enabled. In
-    // dev (NODE_ENV=development|test) auth.js's request-host fallback
-    // works because the bind address matches the operator-visible
-    // host (localhost:3000); the Docker example explicitly sets
-    // AUTH_URL anyway. In production behind a proxy, the bind
-    // address is the in-cluster service name and the operator-
-    // visible host comes from AUTH_URL — without it, the IdP
-    // redirect_uri is wrong and the OAuth dance breaks at the
-    // very first redirect.
+    // In production auth.js needs the public URL to build the
+    // redirect_uri it sends to the provider. Left to work it out from
+    // the request, it would use the address the server listens on behind
+    // the proxy, and the provider would refuse the sign-in.
     if (env.NODE_ENV === "production" && env.AUTH_URL === undefined) {
       ctx.addIssue({
         code: "custom",
@@ -171,20 +142,10 @@ const schema = z
     }
   });
 
-// `next build` runs page-data collection by importing every
-// route module, which transitively reads `serverEnv.*` at the
-// top level of `lib/auth/session.ts` and `lib/clusters/registry.ts`.
-// The Docker image is built without runtime secrets — those are
-// injected at deploy time — so a strict throw here breaks the
-// image build. We skip validation in the build phase only; each
-// production server process re-evaluates this module on startup
-// (the build artifact is JS source, not a snapshot of module
-// exports), at which point real env is present and validation
-// runs as designed.
-//
-// `NEXT_PHASE` is set by the Next.js CLI; "phase-production-build"
-// is the documented identifier for `next build` and is stable
-// across the App Router lifecycle.
+// `next build` imports every route to collect page data, which evaluates
+// this module, and an image is built without its runtime settings.
+// Validation is therefore skipped during the build; a server validates
+// when it starts.
 const isBuildPhase = process.env.NEXT_PHASE === "phase-production-build";
 
 function loadEnv(): z.infer<typeof schema> {
@@ -193,14 +154,21 @@ function loadEnv(): z.infer<typeof schema> {
   }
   const parsed = schema.safeParse(process.env);
   if (!parsed.success) {
-    // Fail-fast at module load. The Next.js server won't boot if
-    // env is invalid — preferable to a silent runtime auth bypass.
-    // The error message lists every failing field by name; values
-    // are NOT included (could be a token or secret).
+    // Names every failing variable but never its value, which may be a
+    // secret.
     const issues = parsed.error.issues
-      .map((i) => `  - ${i.path.join(".")}: ${i.message}`)
+      .map((i) => {
+        const name = i.path.join(".");
+        return process.env[name] === undefined
+          ? `  - ${name} is not set`
+          : `  - ${name}: ${i.message}`;
+      })
       .join("\n");
-    throw new Error(`Invalid environment for hypercache-monitor:\n${issues}`);
+    throw new Error(
+      `Invalid environment for hypercache-monitor:\n${issues}\n` +
+        "Set these in the environment or in .env.local. For local development, " +
+        "`make dev` writes an .env.local when there is none.",
+    );
   }
   return parsed.data;
 }

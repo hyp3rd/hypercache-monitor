@@ -1,11 +1,7 @@
 import { describe, expect, it, vi } from "vitest";
 import { runChunked } from "./chunk";
 
-/**
- * Pins the streaming + cancellation contract that the bulk
- * page UI relies on. The fetcher is mocked synchronously
- * (Promise.resolve) — we're testing the loop, not network I/O.
- */
+// The fetcher is a stub: these tests are about the loop.
 
 describe("runChunked", () => {
   it("returns immediately for empty input with a 0/0 progress tick", async () => {
@@ -96,7 +92,7 @@ describe("runChunked", () => {
       fetcher,
       signal: controller.signal,
     });
-    // chunk 3 ran and triggered abort; chunks 4,5,6 should NOT run
+    // The third chunk aborted the run; the remaining three never start.
     expect(fetcher).toHaveBeenCalledTimes(3);
     expect(out.results).toEqual(["r1", "r2", "r3"]);
     expect(out.completed).toBe(false);

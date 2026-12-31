@@ -2,30 +2,6 @@ import { NextRequest } from "next/server";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { proxyToCache } from "./proxy";
 
-/**
- * proxy.test.ts pins the security-critical paths the
- * `proxyToCache` forwarder enforces. These tests are
- * non-optional: a regression in any of them is a
- * direct privilege-escalation or token-leak vector.
- *
- * What's covered:
- *   - 401 when no active session (the proxy is the trust
- *     boundary, even when the cache mgmt port itself is
- *     anonymous)
- *   - 403 + FORBIDDEN when scope gate fails
- *   - 403 + CSRF when Origin header doesn't match
- *   - happy GET passes upstream with bearer + X-Request-Id
- *     injected and Cookie/Host stripped
- *   - 502 + UPSTREAM_FAILURE on fetch throw
- *   - 500 + CLUSTER_GONE when registry can't resolve cluster
- *
- * Mocking strategy: hoisted `vi.mock` factories for the
- * session + registry modules so per-test overrides are
- * possible via `vi.mocked(...).mockResolvedValueOnce(...)`.
- * `globalThis.fetch` is spied with `vi.spyOn` to assert
- * the upstream call shape.
- */
-
 vi.mock("@/lib/auth/session", () => ({ activeSession: vi.fn() }));
 
 vi.mock("@/lib/clusters/registry", () => ({
@@ -34,17 +10,11 @@ vi.mock("@/lib/clusters/registry", () => ({
   listClusters: vi.fn(() => []),
 }));
 
-// Re-import the mocked modules so we can configure them per-test.
 const { activeSession } = await import("@/lib/auth/session");
 const { getCluster } = await import("@/lib/clusters/registry");
 
-// `vi.stubGlobal` swaps out the real `fetch` for our mock for
-// the lifetime of the test. We explicitly do NOT use
-// `vi.spyOn(globalThis, "fetch")` here: calling `mockReset` on
-// a spy *restores* the original implementation, which means
-// any test that forgets to queue a `mockResolvedValueOnce`
-// would fall through to the real network — connecting to
-// `http://cache:8081` and timing out → false 502s in tests.
+// A stubbed global, not a spy: resetting a spy restores the real fetch, and
+// a test that forgot to queue a response would then reach the network.
 const fetchMock = vi.fn();
 
 const baseCluster = {
@@ -61,7 +31,6 @@ beforeEach(() => {
   vi.mocked(getCluster).mockReset();
   fetchMock.mockReset();
 
-  // Default happy session — tests override per-case.
   vi.mocked(activeSession).mockResolvedValue({
     clusterId: "default",
     session: {
@@ -103,11 +72,25 @@ describe("proxyToCache", () => {
     vi.mocked(activeSession).mockResolvedValueOnce(null);
     const res = await proxyToCache(makeReq({}), {
       target: "mgmt",
-      path: "/cluster/members",
+      clusterId: "default",
+      segments: ["cluster", "members"],
     });
     expect(res.status).toBe(401);
     const body = (await res.json()) as { code: string };
     expect(body.code).toBe("UNAUTHORIZED");
+    expect(fetchMock).not.toHaveBeenCalled();
+  });
+
+  it("refuses a request for a cluster other than the session's active one", async () => {
+    // A tab that still shows cluster A after another tab switched to B.
+    const res = await proxyToCache(makeReq({ method: "POST" }), {
+      target: "mgmt",
+      clusterId: "another",
+      segments: ["clear"],
+      requiredScope: "admin",
+    });
+    expect(res.status).toBe(409);
+    expect((await res.json()).code).toBe("CLUSTER_MISMATCH");
     expect(fetchMock).not.toHaveBeenCalled();
   });
 
@@ -118,7 +101,8 @@ describe("proxyToCache", () => {
     });
     const res = await proxyToCache(makeReq({}), {
       target: "mgmt",
-      path: "/evict",
+      clusterId: "default",
+      segments: ["evict"],
       requiredScope: "admin",
     });
     expect(res.status).toBe(403);
@@ -129,7 +113,7 @@ describe("proxyToCache", () => {
   it("returns 403 CSRF when Sec-Fetch-Site reports a cross-site request", async () => {
     const res = await proxyToCache(
       makeReq({ method: "POST", headers: { "sec-fetch-site": "cross-site" } }),
-      { target: "api", path: "/v1/cache/k" },
+      { target: "api", clusterId: "default", segments: ["v1", "cache", "k"] },
     );
     expect(res.status).toBe(403);
     expect((await res.json()).code).toBe("CSRF");
@@ -139,7 +123,7 @@ describe("proxyToCache", () => {
   it("returns 403 CSRF when Sec-Fetch-Site reports a same-site (different-origin) request", async () => {
     const res = await proxyToCache(
       makeReq({ method: "POST", headers: { "sec-fetch-site": "same-site" } }),
-      { target: "api", path: "/v1/cache/k" },
+      { target: "api", clusterId: "default", segments: ["v1", "cache", "k"] },
     );
     expect(res.status).toBe(403);
     expect((await res.json()).code).toBe("CSRF");
@@ -150,22 +134,19 @@ describe("proxyToCache", () => {
     fetchMock.mockResolvedValueOnce(new Response("[]", { status: 200 }));
     const res = await proxyToCache(
       makeReq({ method: "POST", headers: { "sec-fetch-site": "same-origin" } }),
-      { target: "api", path: "/v1/cache/k" },
+      { target: "api", clusterId: "default", segments: ["v1", "cache", "k"] },
     );
     expect(res.status).toBe(200);
     expect(fetchMock).toHaveBeenCalledOnce();
   });
 
   it("falls back to Origin/Host comparison when Sec-Fetch-Site is absent", async () => {
-    // Legacy / non-browser clients without Sec-Fetch-Site fall
-    // through to the explicit Origin-host vs Host-header check.
-    // Mismatch → 403; match → forwarded.
     const res = await proxyToCache(
       makeReq({
         method: "POST",
         headers: { origin: "http://attacker.example", host: "localhost:3000" },
       }),
-      { target: "api", path: "/v1/cache/k" },
+      { target: "api", clusterId: "default", segments: ["v1", "cache", "k"] },
     );
     expect(res.status).toBe(403);
     expect((await res.json()).code).toBe("CSRF");
@@ -188,7 +169,11 @@ describe("proxyToCache", () => {
           "x-custom": "preserved",
         },
       }),
-      { target: "mgmt", path: "/cluster/members" },
+      {
+        target: "mgmt",
+        clusterId: "default",
+        segments: ["cluster", "members"],
+      },
     );
 
     expect(res.status).toBe(200);
@@ -209,7 +194,7 @@ describe("proxyToCache", () => {
     fetchMock.mockResolvedValueOnce(new Response("[]", { status: 200 }));
     await proxyToCache(
       makeReq({ headers: { "x-request-id": "trace-abc-123" } }),
-      { target: "mgmt", path: "/health" },
+      { target: "mgmt", clusterId: "default", segments: ["health"] },
     );
     const sentHeaders = fetchMock.mock.calls[0]?.[1]?.headers as Headers;
     expect(sentHeaders.get("x-request-id")).toBe("trace-abc-123");
@@ -219,7 +204,8 @@ describe("proxyToCache", () => {
     fetchMock.mockRejectedValueOnce(new Error("ECONNREFUSED"));
     const res = await proxyToCache(makeReq({}), {
       target: "mgmt",
-      path: "/cluster/members",
+      clusterId: "default",
+      segments: ["cluster", "members"],
     });
     expect(res.status).toBe(502);
     expect((await res.json()).code).toBe("UPSTREAM_FAILURE");
@@ -229,7 +215,8 @@ describe("proxyToCache", () => {
     vi.mocked(getCluster).mockReturnValueOnce(undefined);
     const res = await proxyToCache(makeReq({}), {
       target: "mgmt",
-      path: "/cluster/members",
+      clusterId: "default",
+      segments: ["cluster", "members"],
     });
     expect(res.status).toBe(500);
     expect((await res.json()).code).toBe("CLUSTER_GONE");
@@ -238,13 +225,21 @@ describe("proxyToCache", () => {
 
   it("targets the api base URL when target=api, mgmt base URL when target=mgmt", async () => {
     fetchMock.mockResolvedValueOnce(new Response("[]", { status: 200 }));
-    await proxyToCache(makeReq({}), { target: "api", path: "/v1/cache/k" });
+    await proxyToCache(makeReq({}), {
+      target: "api",
+      clusterId: "default",
+      segments: ["v1", "cache", "k"],
+    });
     expect(String(fetchMock.mock.calls[0]?.[0])).toBe(
       "http://cache:8080/v1/cache/k",
     );
 
     fetchMock.mockResolvedValueOnce(new Response("[]", { status: 200 }));
-    await proxyToCache(makeReq({}), { target: "mgmt", path: "/stats" });
+    await proxyToCache(makeReq({}), {
+      target: "mgmt",
+      clusterId: "default",
+      segments: ["stats"],
+    });
     expect(String(fetchMock.mock.calls[1]?.[0])).toBe(
       "http://cache:8081/stats",
     );
@@ -256,10 +251,135 @@ describe("proxyToCache", () => {
       makeReq({
         path: "/api/clusters/default/mgmt/dist/owners?key=foo&limit=10",
       }),
-      { target: "mgmt", path: "/dist/owners" },
+      { target: "mgmt", clusterId: "default", segments: ["dist", "owners"] },
     );
     const url = new URL(String(fetchMock.mock.calls[0]?.[0]));
     expect(url.searchParams.get("key")).toBe("foo");
     expect(url.searchParams.get("limit")).toBe("10");
+  });
+
+  it("sends a key holding reserved characters as one path segment", async () => {
+    for (const key of ["page:/docs/a", "a?b", "50%", "a#b", "sp ace"]) {
+      fetchMock.mockResolvedValueOnce(new Response("{}", { status: 200 }));
+      await proxyToCache(makeReq({}), {
+        target: "api",
+        clusterId: "default",
+        segments: ["v1", "cache", key],
+      });
+      const url = new URL(String(fetchMock.mock.lastCall?.[0]));
+      expect(url.pathname).toBe(`/v1/cache/${encodeURIComponent(key)}`);
+      expect(url.search).toBe("");
+      expect(url.hash).toBe("");
+    }
+  });
+
+  it("refuses a path that would resolve to another route", async () => {
+    for (const segments of [
+      ["v1", "cache", ".."],
+      ["v1", "cache", "."],
+      ["v1", "", "x"],
+      [],
+    ]) {
+      const res = await proxyToCache(makeReq({}), {
+        target: "api",
+        clusterId: "default",
+        segments,
+      });
+      expect(res.status).toBe(400);
+      expect((await res.json()).code).toBe("BAD_REQUEST");
+    }
+    expect(fetchMock).not.toHaveBeenCalled();
+  });
+
+  describe("a cache that does not answer", () => {
+    // A fetch that never settles on its own, like a request to a node
+    // that accepted the connection and then hangs.
+    const hanging = (_url: unknown, init: RequestInit) =>
+      new Promise<Response>((_resolve, reject) => {
+        init.signal?.addEventListener("abort", () =>
+          reject(new DOMException("aborted", "AbortError")),
+        );
+      });
+
+    beforeEach(() => {
+      vi.useFakeTimers();
+    });
+
+    afterEach(() => {
+      vi.useRealTimers();
+    });
+
+    it("gives up on a read after eight seconds with 504", async () => {
+      fetchMock.mockImplementationOnce(hanging);
+      const pending = proxyToCache(makeReq({}), {
+        target: "mgmt",
+        clusterId: "default",
+        segments: ["cluster", "members"],
+      });
+
+      await vi.advanceTimersByTimeAsync(7_900);
+      await expect(
+        Promise.race([pending, Promise.resolve("still waiting")]),
+      ).resolves.toBe("still waiting");
+
+      await vi.advanceTimersByTimeAsync(200);
+      const res = await pending;
+      expect(res.status).toBe(504);
+      expect((await res.json()).code).toBe("UPSTREAM_TIMEOUT");
+    });
+
+    it("waits longer for a write", async () => {
+      fetchMock.mockImplementationOnce(hanging);
+      const pending = proxyToCache(
+        makeReq({
+          method: "POST",
+          headers: { "sec-fetch-site": "same-origin" },
+        }),
+        {
+          target: "api",
+          clusterId: "default",
+          segments: ["v1", "cache", "batch", "put"],
+        },
+      );
+
+      await vi.advanceTimersByTimeAsync(20_000);
+      await expect(
+        Promise.race([pending, Promise.resolve("still waiting")]),
+      ).resolves.toBe("still waiting");
+
+      await vi.advanceTimersByTimeAsync(10_100);
+      expect((await pending).status).toBe(504);
+    });
+
+    it("takes the time limit a route asks for", async () => {
+      fetchMock.mockImplementationOnce(hanging);
+      const pending = proxyToCache(makeReq({}), {
+        target: "mgmt",
+        clusterId: "default",
+        segments: ["cluster", "members"],
+        timeoutMs: 1_000,
+      });
+      await vi.advanceTimersByTimeAsync(1_100);
+      expect((await pending).status).toBe(504);
+    });
+
+    it("does not cut off an answer that has started, however long it runs", async () => {
+      let passedSignal: AbortSignal | undefined;
+      fetchMock.mockImplementationOnce(
+        async (_url: unknown, init: RequestInit) => {
+          passedSignal = init.signal ?? undefined;
+          return new Response("event: members\n\n", { status: 200 });
+        },
+      );
+      const res = await proxyToCache(makeReq({}), {
+        target: "mgmt",
+        clusterId: "default",
+        segments: ["cluster", "events"],
+      });
+
+      await vi.advanceTimersByTimeAsync(60_000);
+      expect(res.status).toBe(200);
+      expect(passedSignal?.aborted).toBe(false);
+    });
   });
 });

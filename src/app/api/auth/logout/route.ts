@@ -9,31 +9,13 @@ import type { NextRequest } from "next/server";
 import { NextResponse } from "next/server";
 import { z } from "zod";
 
-/**
- * Logout. Two shapes:
- *
- *   POST /api/auth/logout
- *     → Destroys the whole iron-session cookie. Wipes every
- *       cluster's bound session in one go. Original Phase A
- *       behavior.
- *
- *   POST /api/auth/logout?cluster=<id>
- *     → Drops just that cluster's session entry. Other clusters
- *       remain bound. If the active cluster matches the dropped
- *       one, the active is reassigned to whichever bound cluster
- *       remains (deterministic: alphabetical first), or the whole
- *       cookie is destroyed when no clusters remain bound.
- *
- * Cookies are HMAC-sealed, so a logout that just rewrites the
- * cookie is sufficient — no server-side blocklist. The
- * per-cluster path is the deliberate counterpart to Phase C1's
- * "Per-cluster logout still out of scope" stopping condition.
- *
- * Why a deterministic reassignment (not "pick last-active"):
- * the session shape doesn't track per-cluster activity history,
- * and the alphabetical-first choice keeps the post-logout state
- * predictable for tests + operators.
- */
+// Sign out. Without a query it ends every cluster's session. With
+// `?cluster=<id>` it ends that one and keeps the rest; if that cluster
+// was the active one, the first of the remaining clusters by ID becomes
+// active.
+//
+// The session exists only in the sealed cookie, so signing out means
+// rewriting or clearing that cookie.
 
 const querySchema = z.object({
   cluster: z
@@ -59,14 +41,8 @@ export async function POST(req: NextRequest): Promise<Response> {
   const session = await getSession();
 
   if (parsed.data.cluster === undefined) {
-    // Phase C OIDC: when ANY bound cluster's session is OIDC-
-    // sourced, also call auth.js's signOut to clear its cookie
-    // (and best-effort RP-initiated logout against the IdP). The
-    // iron-session destroy clears the per-cluster bindings; the
-    // auth.js signOut clears the IdP-issued access/refresh
-    // tokens. Whole-session logout fires both regardless of
-    // which cluster was active — operators expect "sign out"
-    // to fully end the session.
+    // Signing out of everything also ends the auth.js session, if any
+    // cluster was signed in to through the identity provider.
     if (anyOIDCSession(session.sessions)) {
       await signOutAuthJsBestEffort();
     }
@@ -77,10 +53,8 @@ export async function POST(req: NextRequest): Promise<Response> {
   const targetId = parsed.data.cluster;
   const sessions = { ...(session.sessions ?? {}) };
 
-  // Treat a logout for an unbound cluster as a no-op success
-  // rather than a 404 — operators routinely double-click logout
-  // buttons + dispatch /api/auth/logout from stale tabs, and
-  // returning 404 would mask the (already-correct) end state.
+  // Signing out of a cluster that has no session succeeds: a second
+  // click or a stale tab asks for a state that already holds.
   if (!(targetId in sessions)) {
     return NextResponse.json({
       ok: true,
@@ -90,11 +64,8 @@ export async function POST(req: NextRequest): Promise<Response> {
     });
   }
 
-  // Phase C OIDC: if the cluster being dropped was OIDC-sourced
-  // and no OTHER OIDC-sourced cluster remains, also sign out of
-  // auth.js (clears its cookie + best-effort RP-initiated logout).
-  // We compute this BEFORE deleting the entry from sessions so
-  // the source check sees the entry being dropped.
+  // Note where the session came from before removing it. The auth.js
+  // session ends with the last cluster that was signed in to through it.
   const droppedSession = sessions[targetId];
   const droppedWasOIDC = droppedSession?.source === "oidc";
 
@@ -102,17 +73,11 @@ export async function POST(req: NextRequest): Promise<Response> {
   session.sessions = sessions;
 
   if (droppedWasOIDC && !anyOIDCSession(sessions)) {
-    // Last OIDC session in the bag is gone — clear auth.js's
-    // cookie too. Other (static) clusters may remain; the
-    // iron-session cookie keeps those bound.
     await signOutAuthJsBestEffort();
   }
 
-  // Reassign activeClusterId when the dropped cluster was the
-  // active one. Pick the alphabetically-first remaining bound
-  // cluster for deterministic post-logout state. If none remain,
-  // destroy the whole cookie — leaving an empty session with a
-  // stale activeClusterId would 401 every subsequent proxy call.
+  // With no cluster left the cookie is destroyed: a session naming an
+  // active cluster it has no credentials for would fail every request.
   if (session.activeClusterId === targetId) {
     const remaining = Object.keys(sessions).sort();
     const next = remaining[0];
@@ -142,15 +107,7 @@ export async function POST(req: NextRequest): Promise<Response> {
   });
 }
 
-/**
- * anyOIDCSession is the single source of truth for "should auth.js
- * signOut run?" decisions. The caller (whole-session vs per-cluster
- * branches) computes this against the appropriate sessions snapshot
- * and passes the decision into signOutAuthJsBestEffort.
- *
- * Returns true iff at least one binding in the bag was sealed via
- * the OIDC flow. A nil/empty bag is false.
- */
+/** Whether any cluster's session came from the identity provider. */
 function anyOIDCSession(
   sessions: Record<string, ClusterSession> | undefined,
 ): boolean {
@@ -161,40 +118,21 @@ function anyOIDCSession(
 }
 
 /**
- * signOutAuthJsBestEffort terminates BOTH layers of the OIDC
- * session when an OIDC-sourced binding is being destroyed:
+ * Ends the identity provider's session and then the auth.js one. The
+ * first is what makes the next sign-in ask for credentials again;
+ * without it the provider signs the user straight back in.
  *
- *   1. RP-initiated logout against the IdP's `end_session_endpoint`
- *      using the id_token captured at sign-in time. This is what
- *      actually invalidates the IdP-side session — without this
- *      step, clicking "Sign in with Keycloak" again would silently
- *      reuse the same IdP session (SSO behavior), not prompt the
- *      operator. Best-effort: succeeds when the IdP advertises
- *      end_session_endpoint and accepts the token; degrades to
- *      local-only logout otherwise.
- *
- *   2. Auth.js's local signOut() to clear the auth.js cookie that
- *      was carrying the access_token / id_token / refresh_token.
- *
- * Both calls are wrapped in try/catch — a failure on either side
- * (IdP unreachable, auth.js cookie already cleared by another tab,
- * IdP doesn't support RP-initiated logout) must NOT block the
- * iron-session destroy. The user-visible promise is "you're signed
- * out"; the IdP-side state is best-effort.
- *
- * Pass `redirect: false` to auth.js's signOut so it returns a
- * Response we can ignore rather than redirecting the operator
- * mid-flow — the caller controls the response shape.
+ * Neither failure may stop the sign-out here. The provider may be
+ * unreachable or not support logout, and another tab may already have
+ * cleared the auth.js cookie.
  */
 async function signOutAuthJsBestEffort(): Promise<void> {
   if (!isOIDCEnabled) {
     return;
   }
 
-  // Step 1: RP-initiated logout — read id_token from the auth.js
-  // session, hit the IdP's end_session_endpoint. This must run
-  // BEFORE auth.js's local signOut, since signOut clears the
-  // session cookie auth() needs to read.
+  // The provider first: this needs the ID token from the auth.js session,
+  // which the local sign-out below removes.
   try {
     const session = (await oidcAuth()) as { idToken?: string } | null;
     const idToken = session?.idToken;
@@ -210,7 +148,8 @@ async function signOutAuthJsBestEffort(): Promise<void> {
     console.warn("[logout] RP-initiated logout failed (best-effort):", err);
   }
 
-  // Step 2: clear auth.js's local cookie.
+  // `redirect: false` keeps auth.js from answering with a redirect of
+  // its own.
   try {
     await oidcSignOut({ redirect: false });
   } catch (err) {

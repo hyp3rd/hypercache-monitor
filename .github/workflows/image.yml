@@ -1,18 +1,11 @@
 ---
 name: image
 
-# Build (and on the right refs, publish) the hypercache-monitor
-# container image. Three trigger shapes:
-#   * pull_request — build only, never push (catches Dockerfile
-#     regressions without polluting the registry).
-#   * push to main — build + push as `:main` and `:sha-<short>`
-#     so consumers can pin to either.
-#   * tag push (v*.*.*) — build + push semver-flavored tags
-#     (`:v1.2.3`, `:1.2.3`, `:1.2`, `:1`, `:latest`) for stable
-#     pinning.
-# Multi-arch linux/amd64 + linux/arm64 via buildx + qemu so
-# operators on Apple Silicon (or k8s nodes on Graviton) get a
-# native binary without emulation.
+# Builds the container image for linux/amd64 and linux/arm64, and
+# publishes it to ghcr.io except on pull requests:
+#   pull request     build only
+#   push to main     tags `main` and `sha-<short>`
+#   tag v1.2.3       tags `1.2.3`, `1.2`, `1`, `latest` and `sha-<short>`
 
 on:
   pull_request:
@@ -46,10 +39,8 @@ jobs:
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@v4.4.1
 
-      # Login is gated on non-PR events. Forks running PR workflows
-      # don't have access to GITHUB_TOKEN with packages:write, and
-      # we never push from a PR anyway — so skipping the login step
-      # avoids an avoidable failure on those events.
+      # Pull requests do not push, and those from forks have no token
+      # that could.
       - name: Log in to GHCR
         if: github.event_name != 'pull_request'
         uses: docker/login-action@v4.8.0
@@ -58,15 +49,9 @@ jobs:
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
-      # docker/metadata-action computes the tag set + OCI labels
-      # from the triggering ref. The semver patterns only match
-      # when the ref is a `v*.*.*` tag; on branch/PR pushes they
-      # produce no tags and the type=ref/type=sha entries take over.
-      # `:latest` is restricted to semver tag pushes — production
-      # operators pinning to `:latest` get the highest stable
-      # release, never an in-flight main commit. The `latest=false`
-      # flavor disables the metadata-action default behavior that
-      # would otherwise tag `:latest` on every default-branch push.
+      # The semver patterns apply to version tags only. `latest` is set by
+      # the raw entry on version tags; `latest=false` switches off the
+      # action's own rule for it.
       - name: Compute tags and labels
         id: meta
         uses: docker/metadata-action@v6
@@ -92,7 +77,7 @@ jobs:
           push: ${{ github.event_name != 'pull_request' }}
           tags: ${{ steps.meta.outputs.tags }}
           labels: ${{ steps.meta.outputs.labels }}
-          # GHA cache speeds re-builds when only Go source changed
-          # (the dependency-download layer stays warm).
+          # The layer cache is kept between runs, so unchanged
+          # dependencies are not installed again.
           cache-from: type=gha
           cache-to: type=gha,mode=max

@@ -1,28 +1,11 @@
-/**
- * Tiny RFC 4180 CSV parser + serializer. Hand-rolled rather
- * than pulling in a dependency because:
- *
- *   - papaparse / csv-parse / d3-dsv all weigh > 50 KB minified
- *     for features we don't use (streams, custom delimiters,
- *     newline detection on huge files)
- *   - the bulk import surface needs a *strict* parse: header
- *     row required, RFC 4180 quoting honored, missing columns
- *     produce typed errors. A general-purpose lib's permissive
- *     defaults would mask malformed operator input
- *
- * Scope:
- *   - `,` is the delimiter (no semicolon-locale support)
- *   - `"` quotes; doubled `""` inside quoted fields = literal `"`
- *   - `\r\n` and `\n` both accepted as row terminators
- *   - empty input → `[]`
- *   - parse returns `Record<string, string>` rows keyed by
- *     header. Caller validates required columns explicitly.
- *
- * Anything fancier (multi-line quoted values with embedded
- * newlines, BOM stripping, type coercion) is deliberately out
- * of scope. Operators producing CSV from spreadsheets get a
- * predictable single-line-per-row contract.
- */
+// A small, strict CSV reader and writer (RFC 4180) for the bulk screens.
+// Strict on purpose: a header row is required and every row must have as
+// many fields as the header, so a malformed file is refused instead of
+// being half-imported.
+//
+// The delimiter is a comma. A field may be quoted with `"`, a doubled `""`
+// inside quotes is a literal quote, and rows end with `\n` or `\r\n`. A
+// leading byte order mark is skipped.
 
 export class CsvParseError extends Error {
   constructor(
@@ -35,16 +18,15 @@ export class CsvParseError extends Error {
 }
 
 /**
- * Parse CSV text with a header row. Returns row objects keyed
- * by header column names. Trailing empty lines are ignored.
- *
- * Throws `CsvParseError` on:
- *   - empty input (no header to derive column names)
- *   - rows whose column count differs from the header
- *   - unterminated quoted fields
+ * Parses CSV text into one object per row, keyed by the header's column
+ * names. Blank lines are skipped. Throws `CsvParseError` for empty
+ * input, a row with the wrong number of fields, or a quote that is never
+ * closed.
  */
 export function parseCsv(text: string): Record<string, string>[] {
-  const rows = parseRows(text);
+  // Spreadsheet programs start a UTF-8 file with a byte order mark, which
+  // would otherwise become part of the first column's name.
+  const rows = parseRows(text.startsWith("\uFEFF") ? text.slice(1) : text);
   if (rows.length === 0) {
     throw new CsvParseError("input is empty (need at least a header row)", 1);
   }
@@ -52,7 +34,7 @@ export function parseCsv(text: string): Record<string, string>[] {
   const out: Record<string, string>[] = [];
   for (let i = 1; i < rows.length; i++) {
     const row = rows[i]!;
-    if (row.length === 1 && row[0] === "") continue; // trailing blank line
+    if (row.length === 1 && row[0] === "") continue; // a blank line
     if (row.length !== header.length) {
       throw new CsvParseError(
         `expected ${header.length} columns, got ${row.length}`,
@@ -69,13 +51,9 @@ export function parseCsv(text: string): Record<string, string>[] {
 }
 
 /**
- * Serialize an array of objects as CSV. The header is taken
- * from the first object's keys (caller-controlled column
- * order). Values are coerced via `String(...)`; null / undefined
- * become empty strings.
- *
- * Quoting policy: a value is wrapped in `"..."` if it contains
- * `,`, `"`, `\r`, or `\n`. Embedded `"` are doubled.
+ * Writes objects as CSV. The columns are the keys of the first object, in
+ * its order. Null and undefined become empty fields; a value holding a
+ * comma, a quote or a line break is quoted.
  */
 export function serializeCsv(rows: Record<string, unknown>[]): string {
   if (rows.length === 0) return "";
@@ -101,8 +79,6 @@ function quoteField(s: string): string {
   return s;
 }
 
-// ---- Internal: row tokenizer ---------------------------------
-
 function parseRows(text: string): string[][] {
   if (text.length === 0) return [];
 
@@ -118,7 +94,7 @@ function parseRows(text: string): string[][] {
     if (inQuotes) {
       if (ch === '"') {
         if (text[i + 1] === '"') {
-          // Doubled quote = literal "
+          // A doubled quote stands for one quote.
           field += '"';
           i += 2;
           continue;
@@ -148,7 +124,7 @@ function parseRows(text: string): string[][] {
       field = "";
       rows.push(row);
       row = [];
-      // Eat \r\n as one terminator
+      // \r\n is one line ending.
       if (ch === "\r" && text[i + 1] === "\n") i += 2;
       else i++;
       line++;
@@ -162,7 +138,7 @@ function parseRows(text: string): string[][] {
     throw new CsvParseError("unterminated quoted field", line);
   }
 
-  // Trailing field/row (no newline at EOF)
+  // The last row, when the text does not end with a line break.
   if (field.length > 0 || row.length > 0) {
     row.push(field);
     rows.push(row);

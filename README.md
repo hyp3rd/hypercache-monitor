@@ -1,146 +1,103 @@
 # HyperCache Monitor
 
-Operator control panel for [HyperCache](https://github.com/hyp3rd/hypercache)
-distributed cache clusters. **v0.11.0 · Phase C+ complete** — every operator
-surface is shipped: multi-cluster registry, live SSE topology, Eviction
-Controls (admin-scoped), per-cluster identity from `/v1/me`, hostname-
-default cluster routing, per-cluster logout, and optional auth.js v5 OIDC
-sign-in (with automatic token refresh + RP-initiated logout) alongside the
-existing operator-issued bearer flow.
+A web console for operating [HyperCache](https://github.com/hyp3rd/hypercache)
+clusters. It shows whether a cluster is healthy, where each key lives and what
+it holds, and what the nodes are doing, and it runs the few maintenance
+operations the cache offers.
 
-## Architecture
+## Screens
+
+| Screen      | Path           | What it is for                                                                                                                                                   |
+| ----------- | -------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Cluster     | `/`            | Health in one sentence, the hash ring with one track per node, the node table, the cluster's settings, and live rates. Type a key to see which nodes hold it.    |
+| Keys        | `/keys`        | Every key of the cluster, filtered by prefix or glob. Selecting one shows its value (JSON, text, hex, base64), expiry, version and owners. Create, edit, delete. |
+| Metrics     | `/metrics`     | Rates over the last 15 minutes as charts, then every counter the node reports, grouped and explained. Counters at zero are hidden until asked for.               |
+| Bulk        | `/bulk`        | Read, write (from CSV) or delete many keys. Work goes out in requests of 1,000 keys and can be stopped.                                                          |
+| Maintenance | `/maintenance` | Run an expiry or eviction pass, or clear the cache. Needs the `admin` scope.                                                                                     |
+| API         | `/reference`   | The cluster's own OpenAPI document, rendered: every operation with its parameters, body and responses.                                                           |
+| Access      | `/access`      | Who you are signed in as and which scopes your token has. Reached from the account menu.                                                                         |
+
+`Cmd+K` or `Ctrl+K` opens a palette that jumps to a screen, opens a key by
+name, switches cluster or theme. `/` focuses the key filter on the Keys
+screen.
+
+## How it talks to the cache
 
 ```text
-   ┌──────────┐    sealed cookie    ┌──────────────┐    bearer + scope    ┌──────────────┐
-   │  Browser │────────────────────▶│  Next.js 16  │─────────────────────▶│   HyperCache │
-   │          │                     │  (this app)  │                      │   :8080 API  │
-   └──────────┘                     │              │                      │   :8081 Mgmt │
-                                    │  iron-session│                      └──────────────┘
-                                    │  proxy       │
-                                    └──────────────┘
+┌─────────┐  session cookie  ┌─────────────────┐  bearer token  ┌────────────────────┐
+│ Browser │ ───────────────▶ │ Monitor         │ ─────────────▶ │ HyperCache node    │
+│         │                  │ (Next.js server)│                │  client API        │
+└─────────┘                  └─────────────────┘                │  management API    │
+                                                                └────────────────────┘
 ```
 
-The browser **never** addresses the cache directly — three reasons:
+The browser never talks to the cache and never holds the token:
 
-1. **CORS is absent** on both cache listeners. Browser → cache fails out of the box.
-1. **Bearer-in-browser is XSS-readable**. The only safe shape for a financial-environment
-   panel is an httpOnly session cookie sealed by [iron-session](https://github.com/vvo/iron-session).
-1. **Admin-scope gating** is enforced in two places: the cache's
-   management port enforces `admin` scope server-side on `/evict` /
-   `/clear` / `/trigger-expiration` (shipped in Phase C, see the cache
-   repo's per-route policy enforcement); the monitor's proxy still
-   gates the same scope client-side, so a read-only token never reaches
-   the upstream mutating routes through the UI.
+- The token is checked against the cluster at sign-in and then kept in an
+  encrypted, `httpOnly` cookie ([iron-session](https://github.com/vvo/iron-session)).
+- Every request to the cache goes through
+  [`src/lib/api/proxy.ts`](src/lib/api/proxy.ts), which requires a session,
+  checks the scope a route needs, refuses cross-origin writes, and attaches
+  the token.
+- [`src/proxy.ts`](src/proxy.ts) sends a visitor without a session to
+  `/login` before any screen renders.
 
-Every request flows: browser → Next.js edge proxy
-([src/proxy.ts](src/proxy.ts)) gates the session → API route
-([src/lib/api/proxy.ts](src/lib/api/proxy.ts)) attaches the bearer token from the
-sealed cookie + injects an `X-Request-Id` for cross-process correlation.
-
-## Stack
-
-- **Next.js 16** App Router + React 19 + TypeScript strict
-  (`noUncheckedIndexedAccess`, `noImplicitOverride`, `isolatedModules`)
-- **shadcn/ui + Tailwind v4** (CSS-first config, no `tailwind.config.js`)
-- **iron-session v8** for the per-cluster session bindings
-- **auth.js v5** (next-auth) for the optional OIDC sign-in flow,
-  layered alongside the static-bearer paste form
-- **TanStack Query v5** for client-side polling fallback (Topology
-  uses SSE first; metrics + bulk + key inspector poll at 2s / 30s)
-- **EventSource** (browser-native) for the Topology live updates
-- **Recharts** via shadcn/ui charts for the Metrics dashboard
-- **TanStack Table v8** for the Bulk-operations results tables
-- **Hey API** (`@hey-api/openapi-ts`) for typed clients off the cache's OpenAPI 3.1 spec
-- **Vitest + Playwright + axe-core** for tests
-- Self-hosted **Roboto / Roboto Slab / Roboto Mono** via `next/font/google`
-
-## Prerequisites
-
-- Node 25 (or current LTS). Pinned in [.nvmrc](.nvmrc) and
-  [package.json#engines](package.json).
-- A running HyperCache cluster — see the
-  [cache repo's quickstart](https://github.com/hyp3rd/hypercache).
-  Local 5-node cluster: `make start-dev-scaled`
-  (requires a sibling checkout of the cache repo).
+The monitor is configured with one client API address and one management
+address per cluster, so it speaks to one node. Membership, the ring and the
+key list are cluster-wide either way. The counters on the Metrics screen
+are that one node's.
 
 ## Quick start
 
-```bash
-nvm use            # Node 25
-npm ci             # frozen install from package-lock
-cp .env.example .env.local   # see "Environment" below; create this manually
-make dev           # next dev on :3000
-```
-
-Open <http://localhost:3000> and sign in. Two shapes coexist:
-
-- **Static bearer (always available)** — paste the token your cache
-  operator issued (matches an entry in `HYPERCACHE_AUTH_CONFIG` on the
-  server). Suited for machine integrations, break-glass, and CI.
-- **OIDC sign-in (when `AUTH_OIDC_ISSUER` is set)** — a "Sign in with
-  &lt;provider&gt;" button renders above the form and runs the auth.js v5
-  redirect flow against your IdP (Keycloak, Auth0, Microsoft Entra,
-  Okta, or any standards-compliant OIDC provider). The IdP-issued
-  access token is sealed into the same iron-session shape as a pasted
-  bearer; downstream proxy code is unaware of the source.
-
-Either path lands on Topology.
-
-### Try OIDC end-to-end without configuring an IdP
-
-[`examples/oidc/`](examples/oidc/) ships a self-contained Docker stack:
-a 5-node HyperCache cluster + a pre-seeded Keycloak realm + the
-Monitor, all wired together. Bring it up with one command:
+You need Node 26 (see [`.nvmrc`](.nvmrc)) and a HyperCache cluster. For a
+local five-node cluster, clone the cache repository next to this one and run
+`make start-dev-scaled`.
 
 ```bash
-make start-oidc          # builds + starts the full stack
-make oidc-logs           # tail logs
-make stop-oidc           # stop (preserves Keycloak state)
-make clean-oidc          # full teardown including volumes
+npm ci
+make start-dev-scaled    # or use a cluster you already have
+make dev                 # http://localhost:3000
 ```
 
-Three test users are pre-created (`admin`/`admin`, `ops`/`ops`,
-`viewer`/`viewer`) covering every scope combination the cache
-understands. See [examples/oidc/README.md](examples/oidc/README.md)
-for the operator guide and the one-time `/etc/hosts` step.
+The first `make dev` writes a git-ignored `.env.local` that points at the
+local cluster and holds a generated session secret. Edit it to use another
+cluster; variables set in the shell win over it.
 
-## Environment
+Sign in with a bearer token of the cluster (`dev-token` for the local
+cluster above).
 
-Validated at boot via zod ([src/env/server.ts](src/env/server.ts)) — the
-process refuses to start on any missing or malformed value.
+To try single sign-on without setting up an identity provider,
+[`examples/oidc/`](examples/oidc/) starts a cache cluster, a Keycloak with
+three test users and the monitor with `make start-oidc`.
 
-| Variable                              | Required        | Description                                                                                                                                                                          |
-| ------------------------------------- | --------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
-| `HYPERCACHE_MONITOR_CLUSTERS`         | conditional     | Path to a YAML cluster registry (see [Multi-cluster registry](#multi-cluster-registry)). When set, overrides the URL pair below.                                                     |
-| `HYPERCACHE_API_URL`                  | conditional     | Single-cluster fallback: client API base URL (e.g. `http://cache:8080`). Required when `HYPERCACHE_MONITOR_CLUSTERS` is unset.                                                       |
-| `HYPERCACHE_MGMT_URL`                 | conditional     | Single-cluster fallback: management HTTP base URL (e.g. `http://cache:8081`). Required when `HYPERCACHE_MONITOR_CLUSTERS` is unset.                                                  |
-| `IRON_SESSION_SECRET`                 | yes             | Cookie sealing key, ≥ 32 chars. Generate with `openssl rand -base64 48`.                                                                                                             |
-| `IRON_SESSION_COOKIE_NAME`            | no              | Defaults to `hcm_session`. Override only for multi-instance hosts.                                                                                                                   |
-| `BASE_URL`                            | no              | Next.js `basePath` (e.g. `/web` for OpenShift sub-path routing). Defaults to `/`.                                                                                                    |
-| `HYPERCACHE_MONITOR_ENABLE_ADMIN_OPS` | no              | When `"true"` AND session has `admin` scope, enables the eviction control proxy. Off by default — see [Eviction Controls](#eviction-controls) below.                                 |
-| `AUTH_OIDC_ISSUER`                    | OIDC: yes       | OIDC IdP issuer URL. Auth.js fetches `<issuer>/.well-known/openid-configuration` on first sign-in. When unset, OIDC is disabled and the login page is byte-identical to pre-Phase-C. |
-| `AUTH_OIDC_CLIENT_ID`                 | OIDC: yes       | OAuth2 client ID registered at the IdP.                                                                                                                                              |
-| `AUTH_OIDC_CLIENT_SECRET`             | OIDC: yes       | OAuth2 client secret registered at the IdP.                                                                                                                                          |
-| `AUTH_OIDC_SCOPES`                    | no              | Space-separated scopes requested at `/authorize`. Defaults to `openid profile email`.                                                                                                |
-| `AUTH_OIDC_PROVIDER_NAME`             | no              | Display name in the "Sign in with X" button. Defaults to `Identity Provider`.                                                                                                        |
-| `AUTH_SECRET`                         | OIDC: yes       | auth.js JWT-session signing secret, ≥ 32 chars. Generate with `openssl rand -base64 48`.                                                                                             |
-| `AUTH_URL`                            | OIDC: prod: yes | Canonical URL of the monitor (e.g. `https://monitor.example.com`). Pin this for proxied / TLS-terminated deployments so OIDC `redirect_uri` stays host-stable.                       |
+## Configuration
 
-At least one cluster source must be configured: either
-`HYPERCACHE_MONITOR_CLUSTERS` (recommended) or both
-`HYPERCACHE_API_URL` + `HYPERCACHE_MGMT_URL`. If both are set, the
-YAML wins and the env-pair is ignored (logged at boot).
+Environment variables are validated when the server starts
+([`src/env/server.ts`](src/env/server.ts)); it does not start with a missing
+or malformed value.
 
-OIDC config is all-or-nothing: zod's `superRefine`
-([src/env/server.ts](src/env/server.ts)) rejects partial `AUTH_OIDC_*`
-configurations at boot — the monitor refuses to start rather than
-render an OIDC button that 500s the moment an operator clicks it.
+| Variable                      | Needed                | Meaning                                                                                                        |
+| ----------------------------- | --------------------- | -------------------------------------------------------------------------------------------------------------- |
+| `IRON_SESSION_SECRET`         | always                | Key for the session cookie, at least 32 characters. `openssl rand -base64 48` makes one.                       |
+| `HYPERCACHE_MONITOR_CLUSTERS` | this, or the next two | Path to a clusters file (below).                                                                               |
+| `HYPERCACHE_API_URL`          | without a file        | The client API address of a node. With the next variable it defines a single cluster named `default`.          |
+| `HYPERCACHE_MGMT_URL`         | without a file        | The management address of the same node.                                                                       |
+| `IRON_SESSION_COOKIE_NAME`    | no                    | Cookie name, `hcm_session` by default.                                                                         |
+| `BASE_URL`                    | no, at build time     | Serves the app under a path prefix such as `/monitor`.                                                         |
+| `AUTH_OIDC_ISSUER`            | for single sign-on    | Issuer URL of the identity provider. Setting it turns single sign-on on and makes the next three required.     |
+| `AUTH_OIDC_CLIENT_ID`         | with the issuer       | OAuth client ID.                                                                                               |
+| `AUTH_OIDC_CLIENT_SECRET`     | with the issuer       | OAuth client secret.                                                                                           |
+| `AUTH_SECRET`                 | with the issuer       | Signing key for the sign-on session, at least 32 characters.                                                   |
+| `AUTH_URL`                    | with it in production | Public URL of the monitor, such as `https://monitor.example.com`. The redirect back from the provider uses it. |
+| `AUTH_OIDC_SCOPES`            | no                    | Scopes to request, `openid profile email` by default.                                                          |
+| `AUTH_OIDC_PROVIDER_NAME`     | no                    | The name on the sign-in button.                                                                                |
 
-### Multi-cluster registry
+If both a clusters file and the URL pair are set, the file wins.
 
-For multi-cluster operation, point `HYPERCACHE_MONITOR_CLUSTERS` at
-a YAML file mapping cluster id → metadata. See
-[`clusters.example.yaml`](clusters.example.yaml) for the full shape:
+### Clusters file
+
+One monitor can serve several clusters. Point `HYPERCACHE_MONITOR_CLUSTERS`
+at a YAML file like [`clusters.example.yaml`](clusters.example.yaml):
 
 ```yaml
 default:
@@ -149,179 +106,123 @@ default:
   mgmtBaseUrl: "http://cache:8081"
 prod-eu:
   name: "Production EU"
+  hosts: ["monitor-eu.example.com"]
   apiBaseUrl: "https://cache-eu.example.com"
   mgmtBaseUrl: "https://cache-eu.example.com:8081"
 ```
 
-Cluster ids must match `[a-zA-Z0-9_-]+` — they appear in proxy
-URLs and TanStack queryKeys. The login form renders a cluster
-`<Select>` when more than one cluster is registered; the topbar
-picker flips between clusters the operator has authenticated
-against. Each cluster requires a separate token (issued by that
-cluster's `HYPERCACHE_AUTH_CONFIG`); switching to a cluster the
-session has not bound credentials for redirects to
-`/login?cluster=<id>`.
+- A cluster ID may use letters, digits, `_` and `-`.
+- Each cluster has its own token, so each needs its own sign-in. Switching
+  to a cluster you have not signed in to takes you to the sign-in page for
+  it.
+- `hosts` is optional. A visitor who opens the sign-in page on one of these
+  host names gets that cluster preselected. It decides nothing else.
+- The file is read again within two seconds of a change. A file that does
+  not parse is logged and the last good version stays in use.
 
-**Hostname-aware default (Phase C2).** Each entry may include an
-optional `hosts: [...]` allowlist of bare hostnames (lowercase, no
-scheme, no port). When the monitor serves multiple hostnames from a
-single binary, the matching `Host` header on `/login` preselects
-that cluster in the picker. Two clusters cannot claim the same
-host (loader rejects at boot). The Host header is never consulted
-in any auth gate — purely a UX default; operators always pick
-freely from the dropdown.
+### Single sign-on
 
-**Live reload (Phase C2).** The YAML file is `fs.watchFile`-polled
-on a 2-second interval. Edits propagate to the running monitor
-without a restart. Bad parses (typo, duplicate host, removed file)
-log to stderr and keep the previous valid registry — operators
-iterate without bringing the monitor down. Single-cluster
-deployments need no YAML and keep working with the legacy
-`HYPERCACHE_API_URL` / `HYPERCACHE_MGMT_URL` pair.
+With `AUTH_OIDC_ISSUER` set, the sign-in page offers the identity provider
+next to the token field. The provider's access token is used as the bearer
+token, so the cache must be set up to verify tokens from the same issuer.
+The monitor refreshes the token shortly before it expires and, on sign-out,
+also ends the session at the provider.
 
-**Per-cluster identity (Phase C2).** The login flow probes
-`GET /v1/me` on the selected cluster. The cache returns the
-operator's resolved identity (token ID or mTLS subject CN) and
-the actual scopes the bound credential carries — no more optimistic
-three-scope grants. Pre-Phase-C2 cache binaries return 404 on
-`/v1/me`; the monitor surfaces a clear "cache server too old"
-error instead of a generic upstream failure.
+## Working with different cache versions
 
-## Quality gates
+The monitor reads the cache's answers tolerantly, so that the two can be
+upgraded separately:
 
-The [Makefile](Makefile) is the contract per
-[AGENTS.md](.claude/CLAUDE.md) §4. Before declaring a task done:
+- A member state it does not know is shown as "Unknown".
+- A metric the cache does not report is marked "Not reported" instead of
+  failing the screen; one the monitor has no description for is listed
+  under its raw name.
+- Sign-in needs the cache's `GET /v1/me`, which says who a token belongs
+  to and what it may do.
 
-```bash
-make ci    # fmt-check + lint + typecheck + test + sec + build
-make e2e   # Playwright + axe-core a11y
-```
+## Security notes
 
-Individual gates while iterating:
+- The session cookie is `httpOnly`, `SameSite=Lax`, valid for eight hours,
+  and `Secure` when `AUTH_URL` is `https` (or, without `AUTH_URL`, in
+  production).
+- The session exists only in that cookie; there is no server-side store.
+  Signing out clears it in the browser.
+- Requests that change something are accepted only from the monitor's own
+  origin (`Sec-Fetch-Site`, or `Origin` against `Host` where the browser
+  does not send it).
+- Redirects are built from the `Host` and `X-Forwarded-*` headers. Run the
+  monitor behind a proxy that sets them, and set `AUTH_URL`.
+- Scopes are checked twice: by the monitor before a request leaves, and by
+  the cache.
 
-| Target           | Purpose                                                     |
-| ---------------- | ----------------------------------------------------------- |
-| `make fmt`       | Auto-format with Prettier.                                  |
-| `make fmt-check` | Verify formatting (CI-friendly).                            |
-| `make lint`      | ESLint flat config.                                         |
-| `make typecheck` | `tsc --noEmit`.                                             |
-| `make test`      | Vitest unit + component tests (235 tests across 28 files).  |
-| `make e2e`       | Playwright + axe-core (24 scenarios across 9 spec files).   |
-| `make sec`       | `npm audit --audit-level=high`.                             |
-| `make build`     | Production build (`next build`, standalone output).         |
-| `make codegen`   | Regenerate the typed OpenAPI client from a running cluster. |
+## Development
 
-CI runs `make ci` and `make e2e` separately
-([.github/workflows/](.github/workflows/)) so a flaky browser test doesn't block lint signal.
+Next.js 16 (App Router) with React 19, Tailwind CSS 4, Radix primitives,
+TanStack Query and Table, zod, iron-session and auth.js. Charts and the
+ring are plain SVG.
 
-## Eviction Controls
+### TypeScript
 
-`POST /evict`, `POST /clear`, `POST /trigger-expiration` on the cache's
-management port require `admin` scope server-side as of Phase C. The
-UI's proxy
-([src/app/api/clusters/\[clusterId\]/mgmt/control/\[op\]/route.ts](src/app/api/clusters/%5BclusterId%5D/mgmt/control/%5Bop%5D/route.ts))
-adds a second gate: it 501s by default, and only forwards when both
-flags align —
+Two TypeScript versions are installed side by side, the way the TypeScript 7
+release notes describe:
 
-- `HYPERCACHE_MONITOR_ENABLE_ADMIN_OPS=true` is set on the monitor, AND
-- the operator's session carries `admin` scope.
+- `tsc`, and so `make typecheck`, is TypeScript 7, the native compiler. It
+  is installed under the alias `@typescript/native`.
+- The package named `typescript` is `@typescript/typescript6`. ESLint
+  (typescript-eslint) needs TypeScript's programming interface, which
+  TypeScript 7 does not ship, and `next build` runs the compiler of
+  whatever package is named `typescript` for its own check.
 
-A read-only token can never reach the upstream mutating routes through
-the UI even with the env flag on; the cache's per-route policy is
-the authoritative gate. The monitor flag exists so air-gapped or
-read-only deployments can hide the controls entirely.
+So the code is checked by both. Once typescript-eslint supports TypeScript
+7, the two entries can become a plain `typescript@^7`.
 
-## Roadmap
+### Checks
 
-| Phase  | Surfaces                                                                                                                                                                                                              | Status  |
-| ------ | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------- |
-| **A**  | Bootstrap + auth shell + **Topology** (members / ring / heartbeat)                                                                                                                                                    | shipped |
-| **B1** | Single-Key Inspector (`/keys`)                                                                                                                                                                                        | shipped |
-| **B2** | Metrics dashboard (`/metrics`) — sparklines + ring-buffer rate math                                                                                                                                                   | shipped |
-| **B3** | Bulk operations (`/bulk`) — chunked CSV import + multi-key fetch + bulk delete                                                                                                                                        | shipped |
-| **B4** | Auth posture viewer (`/auth-info`) — identity, scopes, OpenAPI security schemes                                                                                                                                       | shipped |
-| **B5** | Live API spec viewer (`/spec`) — read-only docs renderer                                                                                                                                                              | shipped |
-| **C**  | Multi-cluster registry, hostname-default routing, live YAML reload, per-cluster identity from `/v1/me`, SSE topology, Eviction Controls, per-cluster logout, identity introspection (`/v1/me`), auth.js v5 OIDC flow. | shipped |
-| **C+** | OIDC token refresh (auth.js JWT-callback + iron-session bridge so OIDC sessions survive past the IdP's access-token TTL), RP-initiated logout against the IdP's `end_session_endpoint`.                               | shipped |
-| **v2** | Per-cluster IdP federation, hostname-per-cluster cookie scoping (multi-tenant deployments serving different clusters per hostname).                                                                                   | future  |
+| Command          | What it runs                                                     |
+| ---------------- | ---------------------------------------------------------------- |
+| `make ci`        | The pre-commit hooks, then the next six rows in order.           |
+| `make fmt-check` | Prettier.                                                        |
+| `make lint`      | ESLint.                                                          |
+| `make typecheck` | `tsc --noEmit`.                                                  |
+| `make test`      | Unit and component tests (Vitest).                               |
+| `make sec`       | `npm audit` for high and critical findings.                      |
+| `make build`     | The production build.                                            |
+| `make e2e`       | End-to-end tests (Playwright, with axe accessibility checks).    |
+| `make smoke`     | Scripts that call a live cluster directly and check its answers. |
 
-For wire-contract verification against a live cluster, see
-[`scripts/`](scripts/) — `smoke-bulk.sh` exercises the batch endpoints end
-to end. Run as `make smoke-bulk` after `make start-dev-scaled`.
+The end-to-end tests run the app against small stand-ins for the cache and
+for an identity provider ([`tests/e2e/fixtures/`](tests/e2e/fixtures/)), so
+they need neither. `make smoke` is what checks the real wire format: run it
+against a cluster after upgrading the cache.
 
-## Auth posture
-
-| What           | Where                                                                                                                                            | Posture                                                                                                                                                                                                                       |
-| -------------- | ------------------------------------------------------------------------------------------------------------------------------------------------ | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| UI ↔ cache     | Bearer token — either operator-issued out-of-band (matches an entry in the cache's `HYPERCACHE_AUTH_CONFIG`) or IdP-issued via OIDC.             | Sealed in iron-session cookie with a `source: "static"` or `source: "oidc"` marker; never reaches the browser as JS-readable state.                                                                                           |
-| OIDC sign-in   | auth.js v5 ([src/lib/auth/oidc.ts](src/lib/auth/oidc.ts)) drives the IdP redirect; the cache verifies via OIDC `ServerVerify` hook.              | Generic OIDC provider (Keycloak, Auth0, Entra, Okta — anything with `/.well-known/openid-configuration`). Single IdP across all clusters; per-cluster federation is v2.                                                       |
-| OIDC refresh   | auth.js's jwt callback refreshes against the IdP's token endpoint when the access token is within 30s of expiry.                                 | Discovery-driven (Keycloak/Auth0/Okta paths handled identically). Refresh-token rotation honoured; failures stamp `RefreshAccessTokenError` and bounce the operator to /login.                                                |
-| UI session     | iron-session v8, 8-hour TTL, `httpOnly` + `SameSite=Strict` + `Secure` (in production).                                                          | Cookie is signed + encrypted with `IRON_SESSION_SECRET`.                                                                                                                                                                      |
-| Auth.js cookie | Separate JWT-strategy cookie holding the IdP-issued access + id + refresh tokens until the post-callback handler seals access into iron-session. | Signed with `AUTH_SECRET`. On logout, RP-initiated logout hits the IdP's `end_session_endpoint` (server-side, with `id_token_hint`) before clearing the local cookie — silent SSO re-auth doesn't happen on the next sign-in. |
-| CSRF           | Origin-header check on mutating verbs in the proxy.                                                                                              | All mutating routes 403 on `Origin` mismatch.                                                                                                                                                                                 |
-
-## Project layout
+### Layout
 
 ```text
 src/
-├── app/                              # Next.js App Router
-│   ├── (app)/                        # Authenticated routes
-│   │   ├── topology/                 # Phase A — members / ring / heartbeat (live SSE since C)
-│   │   ├── keys/                     # Phase B1 — Single-Key Inspector
-│   │   ├── metrics/                  # Phase B2 — sparklines dashboard
-│   │   ├── bulk/                     # Phase B3 — Fetch / Put / Delete tabs
-│   │   ├── auth-info/                # Phase B4 — Auth posture viewer
-│   │   ├── spec/                     # Phase B5 — Live API spec
-│   │   └── admin/                    # Phase C — Eviction Controls (admin scope)
-│   ├── (auth)/login/                 # Static-bearer paste form + OIDC sign-in button
-│   └── api/
-│       ├── auth/
-│       │   ├── login/                # Static-bearer login + /v1/me probe
-│       │   ├── logout/               # Whole-session and per-cluster logout
-│       │   ├── switch-cluster/       # Active-cluster swap (C1)
-│       │   ├── oidc-callback/        # Phase C — post-IdP seal into iron-session
-│       │   └── [...nextauth]/        # auth.js v5 mount (CSRF, callback, signin)
-│       └── clusters/[clusterId]/     # Proxy to cache (api + mgmt + control)
-├── components/                       # shadcn/ui + brand / theme / data-table
-├── env/                              # zod-validated process.env (incl. AUTH_OIDC_*)
-├── lib/
-│   ├── api/                          # proxy.ts + mgmt.ts + bulk.ts + metrics.ts
-│   │                                 #   + spec.ts + spec-raw.ts + keys.ts
-│   │                                 #   + generated/ (Hey API)
-│   ├── auth/
-│   │   ├── session.ts                # iron-session + ClusterSession + activeSession bridge (OIDC token overlay)
-│   │   ├── scopes.ts                 # scope catalog (read / write / admin)
-│   │   └── oidc.ts                   # auth.js v5 factory + jwt refresh + RP-initiated logout
-│   ├── bulk/chunk.ts                 # streaming chunk-and-aggregate helper
-│   ├── clusters/                     # multi-cluster registry + YAML loader (live reload)
-│   ├── csv/                          # RFC 4180 parser + serializer
-│   ├── metrics/                      # ring buffer + polling hook
-│   ├── topology/                     # use-topology-events SSE hook + polling fallback
-│   ├── url/host-base.ts              # base-URL helper for redirects (Next standalone Host-quirk)
-│   └── query/                        # TanStack Query provider + keys + poll
-└── proxy.ts                          # Next 16 edge proxy (formerly middleware)
-
-scripts/
-└── smoke-bulk.sh                     # wire-contract smoke against live cluster
-
-tests/
-└── e2e/
-    ├── fixtures/
-    │   ├── cache-stub.ts             # node:http stand-in for the cache
-    │   ├── clusters-yaml.ts          # writes the temp clusters.yaml at module-load
-    │   └── oidc-stub.ts              # node:http stand-in for the IdP (RS256 JWTs)
-    ├── global-setup.ts               # boots cache + OIDC stubs
-    ├── global-teardown.ts            # closes them cleanly
-    ├── topology.spec.ts              # 3 scenarios + axe-core
-    ├── keys.spec.ts                  # 2 scenarios — single-key round trip
-    ├── metrics.spec.ts               # 2 scenarios — dashboard + a11y
-    ├── bulk.spec.ts                  # 2 scenarios — round trip + a11y
-    ├── auth-info.spec.ts             # 3 scenarios — identity + token-never-shown
-    ├── spec.spec.ts                  # 2 scenarios — renderer + a11y
-    ├── admin.spec.ts                 # 5 scenarios — Eviction Controls + a11y
-    ├── multi-cluster.spec.ts         # 1 scenario  — cross-cluster switch
-    └── oidc.spec.ts                  # 3 scenarios — full IdP roundtrip + logout
+  app/
+    (app)/            the screens, behind the session
+    (auth)/login/     sign-in
+    api/auth/         sign-in, sign-out, cluster switch, single sign-on callback
+    api/clusters/     the proxy routes to the cache
+  components/         shell, ring, charts, shared pieces; ui/ holds the primitives
+  lib/
+    api/              clients and schemas for the cache's two APIs
+    auth/             session and single sign-on
+    cluster/          health summary and the shared data hooks
+    clusters/         the clusters file
+    metrics/          metric catalog and the in-page history
+    ring/             key hashing and the ring model
+  env/                environment validation
+  proxy.ts            sends signed-out visitors to sign-in
+tests/e2e/            Playwright tests and their stand-in servers
+scripts/tests/smoke/  checks against a live cluster
+examples/oidc/        cache, Keycloak and monitor in one Compose stack
 ```
+
+The ring on the Cluster screen is computed in the browser from the vnode
+list the cache reports. [`src/lib/ring/`](src/lib/ring/) hashes keys with
+XXH64 and walks the ring the way the cache does, so the owners it shows for
+a key are the ones the cache would pick.
 
 ## License
 

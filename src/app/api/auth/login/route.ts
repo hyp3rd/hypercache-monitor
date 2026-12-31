@@ -4,40 +4,15 @@ import type { NextRequest } from "next/server";
 import { NextResponse } from "next/server";
 import { z } from "zod";
 
-/**
- * Login route. POSTs from the client form arrive here with
- * `{ token: string, clusterId?: string }`. We:
- *
- *   1. Probe the upstream cluster's `GET /v1/me` with the supplied
- *      bearer. A 200 proves both reachability AND that the token is
- *      valid for the read scope (`/v1/me` is read-protected).
- *   2. Decode the response into the operator's real identity + the
- *      actual scopes the cache granted them.
- *   3. Seal the session cookie with `{ token, identity, scopes }`
- *      under the chosen `clusterId`. `activeClusterId` is set to
- *      that cluster.
- *
- * Phase C2: the previous implementation made two probes
- * (`/v1/openapi.yaml` for reachability, `/v1/owners/__probe__` for
- * read scope) and sealed an optimistic `["read","write","admin"]`
- * scope set with `identity = clusterId`. That meant the proxy's
- * scope check was accidentally permissive (every session believed
- * it had every scope) and write/admin failures only surfaced lazily
- * as 403s from the cache. `/v1/me` collapses both concerns: one
- * probe, real grants, no optimism.
- *
- * Forward-compat: `/v1/me`'s zod schema uses `.passthrough()` so
- * future cache versions can add fields without breaking older
- * monitors.
- */
+// Sign in with a bearer token. The token is tried against the cluster's
+// `GET /v1/me`, which needs the read scope: an answer proves that the
+// cluster is reachable and the token valid, and carries the identity and
+// the scopes the cache grants it. Those go into the session cookie, and
+// the proxy checks scopes against them.
 
 const bodySchema = z.object({
   token: z.string().min(1).max(4096),
-  // Phase C1: optional clusterId selects which cluster the token
-  // is bound to. Defaults to DEFAULT_CLUSTER_ID for back-compat
-  // with the Phase A / B single-cluster login form (token-only
-  // POST body). Cluster ID character set matches the loader's
-  // schema so we reject obvious typos at the boundary.
+  // The cluster to sign in to; the default one when absent.
   clusterId: z
     .string()
     .min(1)
@@ -46,10 +21,8 @@ const bodySchema = z.object({
     .optional(),
 });
 
-// Phase C2: schema for `GET /v1/me` response. Mirrors
-// `IdentityResponse` in the cache's openapi.yaml. `.passthrough()`
-// keeps unknown future fields (e.g. a `via: "bearer" | "mtls"`
-// addition) from breaking older monitors.
+// The fields of `/v1/me` this route uses. Unknown fields pass, so that a
+// newer cache does not break sign-in.
 const meResponseSchema = z
   .object({
     id: z.string().min(1).max(256),
@@ -86,6 +59,8 @@ export async function POST(req: NextRequest): Promise<Response> {
       method: "GET",
       headers: { authorization: `Bearer ${parsed.data.token}` },
       cache: "no-store",
+      // A node that hangs must not leave the sign-in form waiting.
+      signal: AbortSignal.timeout(8_000),
     });
   } catch (err) {
     return NextResponse.json(
@@ -110,14 +85,12 @@ export async function POST(req: NextRequest): Promise<Response> {
     );
   }
   if (probe.status === 404) {
-    // Cache is reachable but doesn't expose /v1/me. Operator is
-    // running a pre-Phase-C2 cache binary against a Phase-C2
-    // monitor; surface the version skew clearly so the fix
-    // (upgrade the cache, or downgrade the monitor) is obvious.
+    // The cache answers but has no /v1/me: it is older than this monitor
+    // supports.
     return NextResponse.json(
       {
         error:
-          "cluster does not expose GET /v1/me; cache server too old for Phase C2 monitor",
+          "cluster does not expose GET /v1/me; cache server too old for this monitor",
         code: "UPSTREAM_FAILURE",
       },
       { status: 502 },
@@ -154,12 +127,6 @@ export async function POST(req: NextRequest): Promise<Response> {
     );
   }
 
-  // Phase C2: seal the REAL identity + scopes the cache reports —
-  // no more optimistic three-scope grant. The proxy's
-  // `auth.session.scopes.includes(opts.requiredScope)` check
-  // (src/lib/api/proxy.ts) becomes correct instead of accidentally
-  // permissive. Lazy 403s from the cache on write/admin attempts
-  // continue to work as defense-in-depth.
   const identity = meParsed.data.id;
   const scopes: Scope[] = meParsed.data.scopes;
 

@@ -1,11 +1,8 @@
 import { describe, expect, it, vi } from "vitest";
 import { ClusterLoaderError, DEFAULT_CLUSTER_ID, loadClusters } from "./loader";
 
-/**
- * Unit tests for the multi-cluster loader. Use the `readFile`
- * + `warn` seams to keep tests hermetic — no real file system
- * touched, no console noise.
- */
+// The loader takes its file reader and its logger as arguments, so these
+// tests touch neither the file system nor the console.
 
 describe("loadClusters — env-fallback path", () => {
   it("synthesizes a single-cluster registry from API/MGMT URLs when no YAML is set", () => {
@@ -88,7 +85,7 @@ prod-eu:
     });
     expect(warn).toHaveBeenCalledTimes(1);
     expect(warn.mock.calls[0]?.[0]).toContain("HYPERCACHE_MONITOR_CLUSTERS");
-    // Env-var URLs must NOT bleed into the parsed registry.
+    // The URLs from the environment are not used.
     expect(out["default"]?.apiBaseUrl).not.toBe("http://shadowed:8080");
   });
 
@@ -111,7 +108,7 @@ prod-eu:
         clustersPath: "/etc/monitor/clusters.yaml",
         apiUrl: undefined,
         mgmtUrl: undefined,
-        // Tab-indented YAML (illegal — js-yaml rejects this strictly).
+        // YAML does not allow tabs for indentation.
         readFile: () => "default:\n\tname: bad",
       }),
     ).toThrow(/failed to parse clusters YAML/);
@@ -129,16 +126,14 @@ prod-eu:
   });
 
   it("rejects a cluster id with disallowed characters", () => {
-    // Zod's record-key validation surfaces as a generic "Invalid
-    // key in record" rather than our custom message; assert on
-    // the wrapping ClusterLoaderError + a looser substring rather
-    // than the exact phrasing zod emits.
+    // zod words a rejected record key in its own way, so only part of
+    // the message is asserted.
     expect(() =>
       loadClusters({
         clustersPath: "/etc/monitor/clusters.yaml",
         apiUrl: undefined,
         mgmtUrl: undefined,
-        // Slash makes the ID dangerous as a URL path segment.
+        // A slash would break the ID out of its URL path segment.
         readFile: () =>
           `bad/id:\n  name: x\n  apiBaseUrl: "http://x"\n  mgmtBaseUrl: "http://y"\n`,
       }),
@@ -179,7 +174,7 @@ prod-eu:
   });
 });
 
-describe("loadClusters — Phase C2 hostname allowlist", () => {
+describe("loadClusters — hosts", () => {
   const yamlWithHosts = `
 default:
   name: "Local cluster"
@@ -203,9 +198,7 @@ prod-eu:
       "monitor-eu.example.com",
       "monitor-eu.internal",
     ]);
-    // Cluster without `hosts` keeps the field undefined (not [])
-    // so login-page logic can distinguish "no allowlist" from
-    // "explicitly empty allowlist" (which would never match).
+    // Absent stays undefined; it does not become an empty list.
     expect(out["default"]?.hosts).toBeUndefined();
   });
 

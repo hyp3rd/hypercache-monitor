@@ -1,226 +1,240 @@
 "use client";
 
+import { CopyButton } from "@/components/copy-button";
+import { EmptyState, ErrorNote, Fact, Facts } from "@/components/page";
 import { Button } from "@/components/ui/button";
-import {
-  Card,
-  CardContent,
-  CardDescription,
-  CardHeader,
-  CardTitle,
-} from "@/components/ui/card";
-import { Separator } from "@/components/ui/separator";
-import type { ItemEnvelope } from "@/lib/api/keys";
-import { decodeBase64, decodeUtf8 } from "@/lib/value-decode";
+import { fetchKey, type ItemEnvelope } from "@/lib/api/keys";
+import { useCluster } from "@/lib/cluster/context";
+import { formatDateTime, formatDuration } from "@/lib/format";
+import { queryKeys } from "@/lib/query/keys";
+import { useNow } from "@/lib/use-now";
+import { cn } from "@/lib/utils";
 import { useState } from "react";
-import { Pencil, X } from "lucide-react";
-import { DeleteKeyButton } from "./delete-key-button";
-import { KeyForm } from "./key-form";
-import { OwnersStrip } from "./owners-strip";
-import { ValueViewer } from "./value-viewer";
+import { ArrowLeft, Pencil, RefreshCw, Trash2 } from "lucide-react";
+import { useQuery } from "@tanstack/react-query";
+import { DeleteKey } from "./delete-key";
+import { KeyEditor } from "./key-editor";
+import { ValueView } from "./value-view";
 
-/**
- * Detail card for a single key. Two modes:
- *   - read mode (default): metadata + owners strip +
- *     ValueViewer (text/hex/base64/download) + Edit/Delete
- *     actions
- *   - edit mode: KeyForm with the current value pre-filled
- *     (UTF-8 decode when valid, otherwise the bare base64
- *     payload as a starting point)
- *
- * When `envelope` is null the key didn't exist on read —
- * we render an empty-state card with a "Create" button that
- * jumps straight to the form. PUT against a non-existent key
- * is the same operation as updating; the cache doesn't
- * distinguish create-vs-update at the wire.
- */
 export function KeyDetail({
-  clusterId,
   keyName,
-  envelope,
-  onAfterDelete,
-  onAfterPut,
+  canWrite,
+  onClose,
 }: {
-  clusterId: string;
-  keyName: string;
-  envelope: ItemEnvelope | null;
-  onAfterDelete: () => void;
-  onAfterPut: () => void;
+  keyName: string | null;
+  canWrite: boolean;
+  onClose: () => void;
 }) {
-  // editing only governs the read-mode → form toggle inside
-  // the populated-envelope branch. The not-found fallback
-  // renders its own form unconditionally and doesn't read
-  // this flag, so initializing to `false` is correct — and
-  // crucially avoids the stale-true that persisted across
-  // the null → value transition after a successful create.
-  const [editing, setEditing] = useState(false);
+  const { id: clusterId } = useCluster();
+  const [dialog, setDialog] = useState<"edit" | "delete" | null>(null);
 
-  if (envelope === null) {
+  const query = useQuery({
+    queryKey: queryKeys.key(clusterId, keyName ?? ""),
+    queryFn: ({ signal }) => fetchKey(clusterId, keyName!, { signal }),
+    enabled: keyName !== null,
+  });
+
+  if (keyName === null) {
     return (
-      <Card className="border-border/50 bg-card/60">
-        <CardHeader>
-          <CardTitle className="font-mono text-base break-all">
-            {keyName}
-          </CardTitle>
-          <CardDescription>
-            Not found. The cache reports no value for this key — store one below
-            to create it.
-          </CardDescription>
-        </CardHeader>
-        <CardContent>
-          <KeyForm
-            clusterId={clusterId}
-            keyName={keyName}
-            initialBody=""
-            onAfterPut={onAfterPut}
-          />
-        </CardContent>
-      </Card>
+      <EmptyState
+        title="Select a key"
+        className="h-full justify-center"
+      >
+        Its value, expiry and owners show up here. Press / to filter the list.
+      </EmptyState>
     );
   }
 
-  const initialBody = textValueOf(envelope.value);
+  const item = query.data;
 
   return (
-    <Card className="border-border/50 bg-card/60">
-      <CardHeader className="space-y-4">
-        <div className="flex flex-wrap items-start justify-between gap-3">
-          <div className="min-w-0 flex-1">
-            <CardTitle className="font-mono text-base break-all">
-              {keyName}
-            </CardTitle>
-            <CardDescription className="mt-1 flex flex-wrap gap-x-3 gap-y-1 text-xs">
-              <Metadata label="Version">{envelope.version}</Metadata>
-              {envelope.origin && (
-                <Metadata
-                  label="Origin"
-                  mono
-                >
-                  {envelope.origin}
-                </Metadata>
-              )}
-              {envelope.ttl_ms !== undefined && envelope.ttl_ms > 0 && (
-                <Metadata label="TTL">{formatTtlMs(envelope.ttl_ms)}</Metadata>
-              )}
-              {envelope.expires_at && (
-                <Metadata label="Expires">{envelope.expires_at}</Metadata>
-              )}
-              {envelope.last_updated && (
-                <Metadata label="Updated">{envelope.last_updated}</Metadata>
-              )}
-              <Metadata
-                label="Node"
-                mono
-              >
-                {envelope.node}
-              </Metadata>
-            </CardDescription>
-          </div>
-          <div className="flex shrink-0 items-center gap-2">
-            <Button
-              variant={editing ? "secondary" : "outline"}
-              size="sm"
-              className="gap-2"
-              onClick={() => setEditing((e) => !e)}
-            >
-              {editing ? (
-                <>
-                  <X
-                    aria-hidden
-                    className="h-3.5 w-3.5"
-                  />
-                  Cancel
-                </>
-              ) : (
-                <>
-                  <Pencil
-                    aria-hidden
-                    className="h-3.5 w-3.5"
-                  />
-                  Edit
-                </>
-              )}
-            </Button>
-            <DeleteKeyButton
-              clusterId={clusterId}
-              keyName={keyName}
-              onAfterDelete={onAfterDelete}
-            />
-          </div>
-        </div>
-        <OwnersStrip
-          owners={envelope.owners}
-          node={envelope.node}
-        />
-      </CardHeader>
-      <Separator className="bg-border/40" />
-      <CardContent className="pt-6">
-        {editing ? (
-          <KeyForm
-            clusterId={clusterId}
-            keyName={keyName}
-            initialBody={initialBody}
-            onAfterPut={() => {
-              setEditing(false);
-              onAfterPut();
-            }}
+    <article
+      aria-label={`Key ${keyName}`}
+      className="p-4 sm:p-5"
+    >
+      <Button
+        variant="ghost"
+        size="sm"
+        onClick={onClose}
+        className="mb-3 -ml-2 lg:hidden"
+      >
+        <ArrowLeft aria-hidden />
+        All keys
+      </Button>
+
+      <header className="flex flex-wrap items-start justify-between gap-x-4 gap-y-2">
+        <div className="flex min-w-0 items-start gap-1">
+          <h2 className="font-mono text-base font-medium break-all">
+            {keyName}
+          </h2>
+          <CopyButton
+            text={keyName}
+            label="Copy key"
           />
+        </div>
+        <div className="flex items-center gap-1">
+          <Button
+            variant="ghost"
+            size="icon-sm"
+            aria-label="Read the key again"
+            title="Read the key again"
+            onClick={() => void query.refetch()}
+          >
+            <RefreshCw
+              aria-hidden
+              className={cn(query.isFetching && "animate-spin")}
+            />
+          </Button>
+          {canWrite && item ? (
+            <>
+              <Button
+                variant="outline"
+                size="sm"
+                onClick={() => setDialog("edit")}
+              >
+                <Pencil aria-hidden />
+                Edit
+              </Button>
+              <Button
+                variant="outline"
+                size="sm"
+                onClick={() => setDialog("delete")}
+              >
+                <Trash2 aria-hidden />
+                Delete
+              </Button>
+            </>
+          ) : null}
+        </div>
+      </header>
+
+      <div className="mt-5">
+        {query.isError ? (
+          <ErrorNote
+            title="The key could not be read"
+            error={query.error}
+            onRetry={() => void query.refetch()}
+          />
+        ) : query.isPending ? (
+          <p className="text-muted-foreground">Reading the key</p>
+        ) : item === null || item === undefined ? (
+          <EmptyState
+            title="No key with this name"
+            className="rounded-lg border sm:items-start sm:text-left"
+            action={
+              canWrite ? (
+                <Button onClick={() => setDialog("edit")}>Create it</Button>
+              ) : null
+            }
+          >
+            It may have expired, been evicted or deleted, or never existed.
+          </EmptyState>
         ) : (
-          <ValueViewer
-            keyName={keyName}
-            base64Value={envelope.value}
+          <Item
+            item={item}
+            readAt={query.dataUpdatedAt}
           />
         )}
-      </CardContent>
-    </Card>
+      </div>
+
+      {dialog === "edit" ? (
+        <KeyEditor
+          mode={item ? "edit" : "create"}
+          keyName={keyName}
+          item={item ?? undefined}
+          onClose={() => setDialog(null)}
+          onStored={() => setDialog(null)}
+        />
+      ) : null}
+      {dialog === "delete" ? (
+        <DeleteKey
+          keyName={keyName}
+          onClose={() => setDialog(null)}
+          onDeleted={() => {
+            setDialog(null);
+            onClose();
+          }}
+        />
+      ) : null}
+    </article>
   );
 }
 
-function Metadata({
-  label,
-  children,
-  mono,
-}: {
-  label: string;
-  children: React.ReactNode;
-  mono?: boolean;
-}) {
+function Item({ item, readAt }: { item: ItemEnvelope; readAt: number }) {
   return (
-    <span className="inline-flex items-center gap-1">
-      <span className="text-muted-foreground/70 text-[10px] font-semibold tracking-[0.18em] uppercase">
-        {label}
-      </span>
-      <span className={mono ? "text-foreground font-mono" : "text-foreground"}>
-        {children}
-      </span>
-    </span>
-  );
-}
+    <div className="space-y-6">
+      <Facts className="grid-cols-2 xl:grid-cols-4">
+        <Fact label="Expires">
+          <Expiry
+            ttlMs={item.ttl_ms}
+            readAt={readAt}
+          />
+        </Fact>
+        <Fact label="Version">
+          <span className="font-mono">{item.version}</span>
+        </Fact>
+        <Fact label="Written through">
+          <span className="font-mono">{item.origin ?? "Unknown"}</span>
+        </Fact>
+        <Fact label="Last updated">
+          {item.last_updated
+            ? formatDateTime(new Date(item.last_updated))
+            : "Unknown"}
+        </Fact>
+      </Facts>
 
-function formatTtlMs(ms: number): string {
-  if (ms < 1000) return `${ms}ms`;
-  const s = Math.floor(ms / 1000);
-  if (s < 60) return `${s}s`;
-  const m = Math.floor(s / 60);
-  if (m < 60) return `${m}m ${s % 60}s`;
-  const h = Math.floor(m / 60);
-  return `${h}h ${m % 60}m`;
+      <section aria-labelledby="owners-title">
+        <h3
+          id="owners-title"
+          className="text-muted-foreground mb-1.5 text-[0.8125rem]"
+        >
+          Held by
+        </h3>
+        <ol className="flex flex-wrap gap-x-5 gap-y-1">
+          {item.owners.map((owner, index) => (
+            <li key={owner}>
+              <span className="font-mono font-medium">{owner}</span>
+              {index === 0 ? (
+                <span className="text-muted-foreground"> primary</span>
+              ) : null}
+            </li>
+          ))}
+        </ol>
+        {!item.owners.includes(item.node) ? (
+          <p className="text-muted-foreground mt-1 text-[0.8125rem]">
+            Read through <span className="font-mono">{item.node}</span>, which
+            asked an owner for it.
+          </p>
+        ) : null}
+      </section>
+
+      <ValueView
+        keyName={item.key}
+        base64={item.value}
+      />
+    </div>
+  );
 }
 
 /**
- * Best-effort decode of the base64 value to UTF-8 for the
- * edit form's initial state. Falls back to the bare base64
- * string when the bytes aren't valid UTF-8 — the operator
- * sees what they can paste back without surprises.
- *
- * Pure function (no hooks) — name deliberately avoids `use`
- * so React's hook-detector doesn't classify it as a hook
- * and refuse the conditional call site in KeyDetail.
+ * Counts down from the time to live the cache reported when the key was
+ * read. Both ends of that sum are this browser's clock, so a clock that
+ * differs from the cache's does not shift the result.
  */
-function textValueOf(base64: string): string {
-  try {
-    const bytes = decodeBase64(base64);
-    return decodeUtf8(bytes) ?? base64;
-  } catch {
-    return base64;
-  }
+function Expiry({
+  ttlMs,
+  readAt,
+}: {
+  ttlMs: number | undefined;
+  readAt: number;
+}) {
+  const now = useNow();
+  if (ttlMs === undefined) return "Never";
+
+  const at = readAt + ttlMs;
+  return (
+    <span title={formatDateTime(at)}>
+      {at > now ? `in ${formatDuration(at - now)}` : "Expired"}
+    </span>
+  );
 }

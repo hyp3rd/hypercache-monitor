@@ -1,19 +1,11 @@
 import { z } from "zod";
 
-/**
- * Client-bundle environment. Only `NEXT_PUBLIC_*` env vars reach
- * the browser; everything else is filtered out by Next.js at
- * build time. Phase A has nothing client-visible — the proxy
- * means the browser never knows the cache's URL or token.
- *
- * Kept as a stub now so future client-only env (e.g. analytics
- * key, feature flags) has an obvious home. Don't sneak server
- * env through to the client by widening this schema.
- */
+// Environment for the browser bundle: only NEXT_PUBLIC_* variables reach
+// it. There are none, because the browser talks only to this app and
+// never needs the cache's address or a token. Server settings must not be
+// added here.
 
-const schema = z.object({
-  // Intentionally empty in Phase A.
-});
+const schema = z.object({});
 
 const parsed = schema.safeParse({});
 

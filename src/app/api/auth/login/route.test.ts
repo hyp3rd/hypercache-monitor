@@ -2,23 +2,8 @@ import { NextRequest } from "next/server";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { POST } from "./route";
 
-/**
- * Pins the Phase C2 login route's branches:
- *
- *   200 — happy path: /v1/me returns {id, scopes}, session sealed with
- *         the real identity + real scopes (not the legacy optimistic
- *         three-scope grant).
- *   401 UNAUTHORIZED — cache returns 401 (invalid bearer).
- *   403 FORBIDDEN — cache returns 403 (token lacks read scope).
- *   502 UPSTREAM_FAILURE — cache returns 404 (pre-C2 binary), 5xx,
- *         or a body that doesn't match the IdentityResponse schema.
- *   400 BAD_REQUEST — body shape rejected by zod.
- *
- * Mocks `fetch` for the upstream probe and `getSession` for the
- * cookie sealing. We assert on the sealed session shape directly
- * because that's the security-critical output: a wrong identity
- * or wrong scope set would compromise downstream auth gates.
- */
+// The session that gets sealed is asserted directly: a wrong identity or
+// scope there would weaken every check made against it later.
 
 vi.mock("@/lib/auth/session", () => ({ getSession: vi.fn() }));
 
@@ -72,7 +57,7 @@ beforeEach(() => {
   vi.mocked(getCluster).mockReturnValue(fakeCluster);
 });
 
-describe("POST /api/auth/login (Phase C2 — /v1/me probe)", () => {
+describe("POST /api/auth/login", () => {
   it("seals real identity + scopes from /v1/me on happy path", async () => {
     const session = makeSession({});
     vi.mocked(getSession).mockResolvedValueOnce(session as never);
@@ -192,9 +177,8 @@ describe("POST /api/auth/login (Phase C2 — /v1/me probe)", () => {
   });
 
   it("returns 502 when /v1/me returns an unknown scope (forward-incompat)", async () => {
-    // A future cache could add a "trace" scope. Older monitors would
-    // see it as an unknown enum and reject. That's the right shape:
-    // the monitor cannot enforce a scope it does not understand.
+    // The monitor cannot enforce a scope it does not know, so it refuses
+    // the sign-in.
     fetchMock.mockResolvedValueOnce(
       new Response(JSON.stringify({ id: "ops", scopes: ["read", "trace"] }), {
         status: 200,
@@ -264,7 +248,7 @@ describe("POST /api/auth/login (Phase C2 — /v1/me probe)", () => {
       identity: "eu-ops",
       scopes: ["read", "admin"],
     });
-    // Other cluster's session preserved (multi-cluster cookie shape).
+    // The other cluster's session is kept.
     expect(session.sessions?.["default"]).toEqual({
       token: "old",
       identity: "default",

@@ -1,40 +1,28 @@
 #!/usr/bin/env bash
-# Smoke test for the HyperCache batch endpoints. Hits a live
-# cache server's client API directly (port 8080 by default),
-# bypassing the Next.js proxy. Validates the wire contract
-# between `cmd/hypercache-server/main.go` and the monitor's
-# `src/lib/api/bulk.ts` schemas — a drift here surfaces as a
-# 502 or zod parse failure in the /bulk page.
+# Smoke test for the cache's batch endpoints, called directly on a running
+# cache and not through the monitor. It checks that the cache answers in
+# the format src/lib/api/bulk.ts reads.
 #
-# What's covered:
-#   1. POST /v1/cache/batch/put
-#      - text + base64-encoded + TTL'd items
-#      - per-item failure surfaces (missing key, invalid base64)
-#      - response shape: results[].{key,stored,bytes?,error?,code?}
-#   2. POST /v1/cache/batch/get
-#      - fetches all stored keys + one missing
-#      - response shape: results[].{key,found,value?,value_encoding?,...}
-#      - value round-trip: base64 → bytes matches what was stored
-#   3. POST /v1/cache/batch/delete
-#      - removes the test keys
-#      - response shape: results[].{key,deleted,owners?,error?,code?}
-#      - verification: subsequent batch/get returns all found=false
-#   4. Edge cases:
-#      - empty keys: [] returns { results: [], node: ... }
-#      - missing-key "" produces per-item error, batch as a whole 200
+#   1. POST /v1/cache/batch/put     text, base64 and TTL items, plus two
+#                                   items that must fail on their own
+#   2. POST /v1/cache/batch/get     three keys found, one missing
+#   3. POST /v1/cache/batch/get     with no keys
+#   4. POST /v1/cache/batch/delete
+#   5. POST /v1/cache/batch/get     again: all missing
+#
+# The keys it writes carry a prefix unique to the run and are deleted on
+# exit.
 #
 # Usage:
-#   ./scripts/smoke-bulk.sh
-#   HYPERCACHE_API_URL=http://cache-1:8080 HYPERCACHE_TOKEN=admin-tok ./scripts/smoke-bulk.sh
+#   make smoke-bulk
+#   HYPERCACHE_API_URL=http://cache-1:8080 HYPERCACHE_TOKEN=... \
+#     ./scripts/tests/smoke/20-smoke-bulk.sh
 #
-# The script is idempotent: it generates a unique key prefix per
-# run and cleans up its keys on exit (success OR failure) via a
-# trap. Aborting mid-run with ^C also triggers cleanup.
+# The defaults, http://localhost:8081 and dev-token, are node 1 of the
+# local cluster started by `make start-dev-scaled`.
 #
-# Exit codes:
-#   0 — all assertions passed
-#   1 — at least one assertion failed (operator gets the full report)
-#   2 — pre-flight failed (curl/jq missing, server unreachable)
+# Exit status: 0 when every check passed, 1 when at least one failed,
+# 2 when curl or jq is missing or the cache cannot be reached.
 
 set -euo pipefail
 

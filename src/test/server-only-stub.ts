@@ -1,12 +1,6 @@
-// Empty stub for `server-only` in the Vitest environment.
-//
-// Next.js's `import "server-only"` is a compile-time guard that
-// errors at build time if the module ends up in the client
-// bundle. Vitest doesn't run the Next.js compiler, so the import
-// resolves to this no-op and tests can exercise server-only code
-// (the proxy, the session helpers, the registry) without
-// fighting the guard.
-//
-// Wired via `vitest.config.mts`'s `resolve.alias["server-only"]`.
+// What `import "server-only"` resolves to under Vitest, through the alias
+// in vitest.config.mts. The import gets its meaning from Next's compiler,
+// which fails a build that puts a server module into the browser bundle;
+// no package of that name is installed for Vitest to find.
 
 export {};

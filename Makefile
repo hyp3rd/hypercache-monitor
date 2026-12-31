@@ -1,15 +1,8 @@
 include .project-settings.env
 
-# HyperCache Monitor — Makefile is the quality-gate contract.
-#
-# AGENTS.md §4: every target listed here must be wired and
-# green before declaring a task done. `make ci` runs the full
-# gate sequence (fmt-check + lint + typecheck + test + sec +
-# build) and is what CI invokes.
-#
-# Why a Makefile over a single npm script: stable target names
-# across repos (the cache repo uses the same vocabulary), and
-# operators expect `make ci` from muscle memory.
+# The project's quality gates and helper commands. `make help` lists them;
+# `make ci` runs every gate and is what the CI workflow calls. The target
+# names match the cache repository's.
 
 REPO_PREFIX ?= github.com/hyp3rd/hypercache-monitor
 NODE_VERSION ?= 26
@@ -18,23 +11,24 @@ SMOKE_TESTS_PATH ?=./scripts/tests/smoke/
 NPM ?= npm
 NPX ?= npx
 
-# All targets are PHONY — none of them produce a tracked
-# artefact. Splitting them out at the bottom keeps the rule
-# bodies readable.
-
-# ---- Help ------------------------------------------------------------
 help: ## Print available targets and their descriptions.
 	@awk 'BEGIN {FS = ":.*##"} /^[a-zA-Z_-]+:.*##/ { printf "  \033[36m%-22s\033[0m %s\n", $$1, $$2 }' $(MAKEFILE_LIST)
 
-# ---- Development -----------------------------------------------------
-# `make build` requires no env stubs: src/env/server.ts skips
-# strict validation during NEXT_PHASE=phase-production-build,
-# which Next sets for us. Runtime (operator deploy) still
-# enforces validation on each fresh server process — the build
-# artifact is JS source, not a snapshot of module exports.
+# Development. The build needs no environment variables: they are
+# validated when the server starts, not during `next build`.
 
-dev: ## Run the dev server (next dev) on :3000.
+dev: .env.local ## Run the dev server (next dev) on :3000.
 	$(NPM) run dev
+
+# Written once, for the cluster `make start-dev-scaled` starts, with a
+# session secret of its own. An existing file is left alone, and variables
+# set in the shell win over it.
+.env.local:
+	@secret="$$(openssl rand -base64 48)" && umask 077 && printf '%s\n' \
+		"HYPERCACHE_API_URL=http://localhost:8081" \
+		"HYPERCACHE_MGMT_URL=http://localhost:9081" \
+		"IRON_SESSION_SECRET=$$secret" > $@
+	@echo "wrote $@ for the local cluster (make start-dev-scaled, token: dev-token)"
 
 build: ## Production build (next build, standalone output).
 	$(NPM) run build
@@ -42,7 +36,8 @@ build: ## Production build (next build, standalone output).
 start: ## Run the production server (requires a prior `make build`).
 	$(NPM) run start
 
-# ---- Quality gates ---------------------------------------------------
+# Quality gates.
+
 fmt: lint ## Auto-format with Prettier.
 	$(NPM) run format
 
@@ -68,14 +63,13 @@ test-watch: ## Vitest in watch mode (interactive).
 e2e: ## Playwright end-to-end suite.
 	$(NPX) playwright test
 
-# `npm audit` exit codes: 1 on findings >= --audit-level threshold.
-# Two transitive moderate postcss vulns ship with Next 16; the
-# fix would downgrade Next to v9 (breaking). We accept moderate
-# findings until Vercel patches and gate CI on `high+` only.
-sec: ## npm audit for high+ severity findings.
+sec: ## npm audit; fails on findings of high severity or above.
 	$(NPM) audit --audit-level=high
 
-pre-commit:
+# Runs the pre-commit hooks that check text files. They need the pyenv
+# environment named `pre-commit`; without pyenv the target prints a note
+# and succeeds.
+pre-commit: ## Run the whitespace, Markdown, YAML and spelling hooks.
 	@if command -v pyenv >/dev/null 2>&1; then \
 		eval "$$(pyenv init -)" && \
 		pyenv activate pre-commit && \
@@ -89,30 +83,12 @@ pre-commit:
 		echo "pyenv command not found"; \
 	fi
 
-# ---- Codegen ---------------------------------------------------------
-codegen: ## Regenerate the OpenAPI typed client from a running cache cluster.
-	$(NPM) run codegen
-
-# CI gate: regenerate + assert no diff. Surfaces drift between
-# the committed generated code and the live spec the cache
-# binary serves.
-codegen-check: ## Regenerate + fail if the output diff is non-empty.
-	$(NPM) run codegen
-	@git diff --exit-code src/lib/api/generated/ \
-		|| (echo "codegen drift detected; commit the regenerated client"; exit 1)
-
-# ---- Composite -------------------------------------------------------
-# Order matters: format-check first (instant), lint next
-# (fastest of the slow checks), build last (longest). Each
-# step fails fast on its own — no point running `build` if
-# typecheck already errored.
+# Every gate, quickest first, stopping at the first failure.
 ci: pre-commit fmt-check lint typecheck test sec build ## Run every quality gate.
 
-# ---- Local cluster (cross-repo) -------------------------------------
-# Brings up the cache cluster expected to be at the sibling
-# `../hypercache` checkout. If the path is wrong, the call
-# fails loudly — better than silently pointing at a stale
-# binary.
+# A local cache cluster, from the cache repository checked out beside this
+# one at ../hypercache.
+
 start-dev-scaled: ## Boot a local 5-node hypercache cluster (sibling repo).
 	@if [ ! -f ../hypercache/docker-compose.cluster.yml ]; then \
 		echo "expected ../hypercache/docker-compose.cluster.yml; clone the cache repo as a sibling"; \
@@ -124,16 +100,10 @@ stop-dev-scaled: ## Tear down the local cluster.
 	@if [ ! -f ../hypercache/docker-compose.cluster.yml ]; then exit 0; fi
 	cd ../hypercache && docker compose -f docker-compose.cluster.yml down
 
-# ---- OIDC end-to-end example (cross-repo) ---------------------------
-# `examples/oidc/` ships a full working stack: the cache cluster
-# (overlaid from the cache repo's docker-compose.cluster.yml), a
-# pre-seeded Keycloak IdP, and the monitor wired to both. See
-# `examples/oidc/README.md` for the operator guide and the one-time
-# `/etc/hosts` entry the OIDC redirect requires.
-#
-# All three targets layer the cache repo's compose with this repo's
-# overlay so the cache cluster definition stays canonical (no fork)
-# and the OIDC additions are visibly scoped to the example dir.
+# The OIDC example: Keycloak, a cache cluster and the monitor, defined in
+# examples/oidc/docker-compose.yml. See examples/oidc/README.md, also for
+# the /etc/hosts entry it needs. The cache image is built from ../hypercache.
+
 OIDC_COMPOSE := -f examples/oidc/docker-compose.yml
 OIDC_PROJECT := --project-name hypercache-oidc
 
@@ -146,18 +116,10 @@ start-oidc: ## Boot the full OIDC stack (cache cluster + Keycloak + monitor).
 		echo "warning: /etc/hosts has no 'keycloak' entry — see examples/oidc/README.md"; \
 		echo "         add this line and re-run:    127.0.0.1   keycloak"; \
 	fi
-	@# Build the monitor image from this repo's root context.
-	@# Compose's bake mode resolves `context: ../..` in surprising
-	@# ways across compose files — building outside compose first
-	@# and then referencing by image: tag is the deterministic shape.
+	@# The compose file refers to the monitor image by tag; build it here.
 	docker build -t hypercache-monitor:oidc-example .
-	@# Build the cache server image ONCE, sequentially. With `up
-	@# --build`, compose triggers parallel builds for every cache
-	@# service that references the same `hypercache-server:oidc-example`
-	@# tag — five concurrent Go builds compile the same binary five
-	@# times and exhaust the docker VM's build disk on first boot.
-	@# Pre-building the image once and dropping `--build` from `up`
-	@# lets the cache services share the result.
+	@# Build the cache image once. The five cache services share its tag,
+	@# and `up --build` would build it for each of them at the same time.
 	docker compose $(OIDC_PROJECT) $(OIDC_COMPOSE) build hypercache-1
 	docker compose $(OIDC_PROJECT) $(OIDC_COMPOSE) up -d
 	@echo ""
@@ -173,12 +135,12 @@ stop-oidc: ## Stop the OIDC stack (preserves volumes and Keycloak realm state).
 clean-oidc: ## Stop the OIDC stack AND drop volumes (full teardown).
 	docker compose $(OIDC_PROJECT) $(OIDC_COMPOSE) down --volumes --remove-orphans
 
-# ---- Smoke tests (live cluster) -------------------------------------
-# Wire-contract checks that hit a real cache server, bypassing
-# the Next.js proxy. Run after `make start-dev-scaled` or
-# against any reachable cluster via the relevant `HYPERCACHE_*`
-# env vars. Not part of `make ci` — these need an external
-# dependency the unit/E2E gates don't.
+# Smoke tests against a running cache, called directly and not through
+# the monitor. They check that the cache answers in the format the monitor
+# reads. Run them after `make start-dev-scaled`, or point them at another
+# cluster with HYPERCACHE_API_URL, HYPERCACHE_MGMT_URL and HYPERCACHE_TOKEN.
+# They are not part of `make ci`.
+
 smoke-keys: ## Smoke-test the single-key endpoints against a live cluster.
 	$(SMOKE_TESTS_PATH)/10-smoke-keys.sh
 
@@ -192,7 +154,7 @@ smoke: smoke-mgmt smoke-keys smoke-bulk ## Run every smoke script in order.
 
 
 .PHONY: help dev build start fmt fmt-check lint lint-fix typecheck \
-	test test-watch e2e sec codegen codegen-check ci \
+	test test-watch e2e sec ci \
 	start-dev-scaled stop-dev-scaled \
 	start-oidc stop-oidc clean-oidc oidc-logs \
 	smoke smoke-bulk smoke-keys smoke-mgmt

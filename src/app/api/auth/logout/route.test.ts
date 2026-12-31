@@ -1,25 +1,9 @@
 import { NextRequest } from "next/server";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
-/**
- * Pins the two logout shapes:
- *
- *   POST /api/auth/logout                 → whole-session destroy
- *   POST /api/auth/logout?cluster=<id>    → drop one entry
- *
- * Mocks `getSession` directly because iron-session's real impl
- * needs a cookie store. The hand-rolled FakeSession exposes the
- * mutable shape the route actually touches (activeClusterId,
- * sessions, save, destroy).
- *
- * Mocks `@/lib/auth/oidc` so the route can import the
- * `isOIDCEnabled` flag + `auth` / `signOut` / `rpInitiatedLogout`
- * helpers without dragging in auth.js's NextAuth() factory +
- * serverEnv evaluation. This test is about the iron-session
- * mutation logic, not the IdP integration — the OIDC-source
- * branch is exercised by re-mocking with `isOIDCEnabled = true`
- * in a dedicated subset (see `enableOIDC`).
- */
+// `getSession` is replaced by a fake with the fields the route touches,
+// and the OIDC module by a stub with OIDC off. The tests of the OIDC
+// branch swap that stub for one with OIDC on (see `enableOIDC`).
 
 vi.mock("@/lib/auth/session", () => ({ getSession: vi.fn() }));
 
@@ -45,10 +29,8 @@ interface FakeSession {
 }
 
 function makeSession(initial: Partial<FakeSession> = {}): FakeSession {
-  // destroy() in iron-session clears the cookie; our fake just
-  // marks the call so tests can assert on it. We also clear the
-  // local copy of sessions+activeClusterId to mirror the real
-  // post-destroy state for any code that reads after destroy.
+  // Clears the fields as the real destroy() leaves them, and records
+  // the call.
   const fake: FakeSession = {
     activeClusterId: initial.activeClusterId,
     sessions: initial.sessions,
@@ -159,8 +141,7 @@ describe("POST /api/auth/logout", () => {
       sessionDestroyed: true,
     });
     expect(session.destroy).toHaveBeenCalledOnce();
-    // save() must not have been called after destroy — iron-session
-    // would write back a stale session cookie.
+    // A save() after destroy() would write the session back.
     expect(session.save).not.toHaveBeenCalled();
   });
 
@@ -180,7 +161,7 @@ describe("POST /api/auth/logout", () => {
       clusterId: "ghost",
       removed: false,
     });
-    // No mutation — original entry intact.
+    // Nothing changed.
     expect(session.sessions).toEqual({
       default: { token: "t1", identity: "ops", scopes: ["read"] },
     });
@@ -216,20 +197,10 @@ describe("POST /api/auth/logout", () => {
 });
 
 /**
- * Re-stubs `@/lib/auth/oidc` with `isOIDCEnabled = true` and the
- * full export surface the route's OIDC branch touches. The
- * module-level mock defaults to false; vi.mocked +
- * Object.defineProperty can't override a const export, so each
- * OIDC test calls this (vi.doMock + vi.resetModules) and then
- * re-imports the route. Heavier, but it keeps to the rule: mock
- * only at the call boundary, never mutate module-internal state.
- *
- * `auth()` resolves to null by default — "no auth.js session to
- * read an id_token from" — so the RP-initiated step is skipped
- * cleanly. Leaving `auth` / `rpInitiatedLogout` out of the mock
- * would trip vitest's missing-export guard inside the route's
- * try/catch and spam the best-effort console.warn into CI output
- * while the test still (misleadingly) passes.
+ * Replaces the OIDC module with one that has OIDC on. A mocked constant
+ * cannot be changed in place, so each test of this branch calls this and
+ * imports the route again. `auth()` answers null by default: no session
+ * to take an ID token from, so the call to the provider is skipped.
  */
 function enableOIDC(overrides: Record<string, unknown> = {}): void {
   vi.doMock("@/lib/auth/oidc", () => ({
@@ -242,7 +213,7 @@ function enableOIDC(overrides: Record<string, unknown> = {}): void {
   vi.resetModules();
 }
 
-describe("POST /api/auth/logout (Phase C — OIDC-source branch)", () => {
+describe("POST /api/auth/logout with an OIDC session", () => {
   beforeEach(() => {
     vi.mocked(getSession).mockReset();
     vi.mocked(oidcModule.signOut).mockReset();
@@ -262,9 +233,7 @@ describe("POST /api/auth/logout (Phase C — OIDC-source branch)", () => {
           token: "idp-jwt",
           identity: "alice",
           scopes: ["read"],
-          // @ts-expect-error — OIDC source extension on the
-          // FakeSession sessions value type. The real
-          // ClusterSession has source?: 'static'|'oidc'.
+          // @ts-expect-error The fake session's type has no source field.
           source: "oidc",
         },
       },
@@ -309,7 +278,7 @@ describe("POST /api/auth/logout (Phase C — OIDC-source branch)", () => {
           token: "idp-jwt",
           identity: "alice",
           scopes: ["read"],
-          // @ts-expect-error — OIDC source extension; see above.
+          // @ts-expect-error As above.
           source: "oidc",
         },
       },
@@ -326,7 +295,7 @@ describe("POST /api/auth/logout (Phase C — OIDC-source branch)", () => {
     });
   });
 
-  it("does NOT call auth.js signOut on per-cluster logout when another OIDC session remains", async () => {
+  it("does not call auth.js signOut on per-cluster logout when another OIDC session remains", async () => {
     enableOIDC();
     const { POST: postWithOIDC } = await import("./route");
 
@@ -337,14 +306,14 @@ describe("POST /api/auth/logout (Phase C — OIDC-source branch)", () => {
           token: "idp-jwt-1",
           identity: "alice",
           scopes: ["read"],
-          // @ts-expect-error — OIDC source extension; see above.
+          // @ts-expect-error As above.
           source: "oidc",
         },
         secondary: {
           token: "idp-jwt-2",
           identity: "alice",
           scopes: ["read"],
-          // @ts-expect-error — OIDC source extension; see above.
+          // @ts-expect-error As above.
           source: "oidc",
         },
       },
@@ -354,7 +323,7 @@ describe("POST /api/auth/logout (Phase C — OIDC-source branch)", () => {
     const res = await postWithOIDC(makeReq("cluster=secondary"));
 
     expect(res.status).toBe(200);
-    // primary still holds an OIDC session — must keep auth.js cookie.
+    // The other cluster still needs the auth.js session.
     expect(oidcModule.signOut).not.toHaveBeenCalled();
   });
 
@@ -373,14 +342,14 @@ describe("POST /api/auth/logout (Phase C — OIDC-source branch)", () => {
           token: "idp-jwt",
           identity: "alice",
           scopes: ["read"],
-          // @ts-expect-error — OIDC source extension; see above.
+          // @ts-expect-error As above.
           source: "oidc",
         },
       },
     });
     vi.mocked(getSession).mockResolvedValueOnce(session as never);
 
-    // The console.warn from the swallow path is expected — silence it.
+    // The route logs the failure; keep that out of the test output.
     const warnSpy = vi.spyOn(console, "warn").mockImplementation(() => {});
 
     const res = await postWithOIDC(makeReq());
@@ -392,11 +361,8 @@ describe("POST /api/auth/logout (Phase C — OIDC-source branch)", () => {
   });
 
   it("hits the IdP's end_session_endpoint with id_token_hint on OIDC-sourced logout", async () => {
-    // The flow under test: whole-session destroy with an OIDC-
-    // sourced binding should call rpInitiatedLogout(idToken) BEFORE
-    // calling auth.js's local signOut. Without this step, the IdP
-    // session persists and SSO silently re-authenticates the
-    // operator on the next sign-in click.
+    // The provider must be told before the local sign-out, or its session
+    // survives and the next sign-in passes without asking for credentials.
     const rpInitiatedLogout = vi.fn().mockResolvedValue(true);
     const authMock = vi.fn().mockResolvedValue({ idToken: "test-id-token" });
 
@@ -410,7 +376,7 @@ describe("POST /api/auth/logout (Phase C — OIDC-source branch)", () => {
           token: "idp-jwt",
           identity: "alice",
           scopes: ["read"],
-          // @ts-expect-error — OIDC source extension; see above.
+          // @ts-expect-error As above.
           source: "oidc",
         },
       },
@@ -421,16 +387,13 @@ describe("POST /api/auth/logout (Phase C — OIDC-source branch)", () => {
 
     expect(res.status).toBe(200);
     expect(rpInitiatedLogout).toHaveBeenCalledWith("test-id-token");
-    // Local signOut still runs to clear auth.js's cookie alongside
-    // the remote IdP session termination.
+    // The local sign-out still runs.
     expect(oidcModule.signOut).toHaveBeenCalled();
     expect(session.destroy).toHaveBeenCalledOnce();
   });
 
   it("swallows RP-initiated logout failures so iron-session destroy still completes", async () => {
-    // IdP unreachable, end_session_endpoint absent, network blip —
-    // the iron-session destroy must still happen so the operator
-    // is at least signed out locally.
+    // Whatever happens at the provider, the session here must end.
     const rpInitiatedLogout = vi
       .fn()
       .mockRejectedValue(new Error("IdP unreachable"));
@@ -446,7 +409,7 @@ describe("POST /api/auth/logout (Phase C — OIDC-source branch)", () => {
           token: "idp-jwt",
           identity: "alice",
           scopes: ["read"],
-          // @ts-expect-error — OIDC source extension; see above.
+          // @ts-expect-error As above.
           source: "oidc",
         },
       },

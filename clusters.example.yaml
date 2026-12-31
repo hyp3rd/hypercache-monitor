@@ -1,27 +1,20 @@
 ---
-# HyperCache Monitor — multi-cluster registry example
+# Example of a clusters file. Point HYPERCACHE_MONITOR_CLUSTERS at a copy
+# of it to offer more than one cluster in the monitor. For a single
+# cluster, HYPERCACHE_API_URL and HYPERCACHE_MGMT_URL are enough and no
+# file is needed.
 #
-# Set HYPERCACHE_MONITOR_CLUSTERS to the absolute path of a copy
-# of this file to register multiple HyperCache clusters with the
-# monitor. The map key is the cluster id; it must match
-# [a-zA-Z0-9_-]+ (it appears in proxy URLs and queryKeys).
+# The key of each entry is the cluster's ID: letters, digits, `_` and `-`.
+# It appears in URLs. An entry has:
 #
-# Each entry:
-#   name        — human label shown in the picker / login form
-#   apiBaseUrl  — client API (DELETE/PUT/GET/HEAD) base URL
-#   mgmtBaseUrl — management HTTP base URL (cluster members,
-#                 stats, control ops)
+#   name         shown in the cluster picker and on the sign-in page
+#   apiBaseUrl   base URL of the cache's client API
+#   mgmtBaseUrl  base URL of the cache's management listener
+#   hosts        optional, see prod-eu below
 #
-# Operators bind a token per cluster from the login screen; the
-# session cookie carries one entry per cluster they have logged
-# into and the picker flips the active one.
-#
-# Single-cluster deployments do NOT need this file — set
-# HYPERCACHE_API_URL + HYPERCACHE_MGMT_URL instead and the loader
-# synthesises a `default` entry.
-#
-# The file is read once at boot. Restart the monitor process to
-# pick up changes.
+# Users sign in to each cluster separately. The file is read again while
+# the monitor runs; if a change does not load, the previous list stays in
+# use and the error is logged.
 
 default:
   name: "Local cluster"
@@ -30,11 +23,10 @@ default:
 
 prod-eu:
   name: "Production EU"
-  # Phase C2: optional hostname allowlist. When the monitor is
-  # deployed multi-tenant (one binary serving multiple hostnames),
-  # the matching Host header on /login preselects this cluster in
-  # the picker. Lowercase, hostname-only — no scheme, no port.
-  # Two clusters cannot claim the same host (loader rejects at boot).
+  # When the sign-in page is opened on one of these host names, this
+  # cluster is preselected. Lowercase host names without scheme or port;
+  # a host name can belong to one cluster only. It only sets the default:
+  # the user can still pick any cluster.
   hosts: ["monitor-eu.example.com", "monitor-eu.internal"]
   apiBaseUrl: "https://cache-eu.example.com"
   mgmtBaseUrl: "https://cache-eu.example.com:8081"

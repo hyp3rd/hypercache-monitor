@@ -1,31 +1,28 @@
 #!/usr/bin/env bash
-# Smoke test for the HyperCache single-key endpoints. Hits a live
-# cache server's client API (port 8080 by default), bypassing the
-# Next.js proxy. Validates the wire contract between
-# `cmd/hypercache-server/main.go` and the monitor's
-# `src/lib/api/keys.ts` schemas — drift here surfaces as a
-# 502 or zod parse failure on the /keys page.
+# Smoke test for the cache's single-key endpoints, called directly on a
+# running cache and not through the monitor. It checks that the cache
+# answers in the format src/lib/api/keys.ts reads.
 #
-# What's covered:
-#   1. PUT /v1/cache/{key}           — store with optional ?ttl
-#   2. GET /v1/cache/{key}           — default: raw bytes
-#                                      Accept:json: ItemEnvelope
-#   3. HEAD /v1/cache/{key}          — metadata in X-Cache-*
-#                                      response headers
-#   4. GET /v1/owners/{key}          — owners array
-#   5. DELETE /v1/cache/{key}        — removes the key
-#   6. Edge cases:
-#        - 404 on missing key (default + json variants)
-#        - 400 on invalid ttl format
+#   1. PUT /v1/cache/{key}      text, binary and with ?ttl
+#   2. GET /v1/cache/{key}      raw bytes, and the JSON envelope
+#   3. HEAD /v1/cache/{key}     metadata in the X-Cache-* headers
+#   4. GET /v1/owners/{key}     the key's owners
+#   5. 404 for a missing key, 400 for a malformed ttl
+#   6. DELETE /v1/cache/{key}
+#
+# The keys it writes carry a prefix unique to the run and are deleted on
+# exit.
 #
 # Usage:
-#   ./scripts/smoke-keys.sh
-#   HYPERCACHE_API_URL=http://cache-1:8080 HYPERCACHE_TOKEN=admin-tok ./scripts/smoke-keys.sh
+#   make smoke-keys
+#   HYPERCACHE_API_URL=http://cache-1:8080 HYPERCACHE_TOKEN=... \
+#     ./scripts/tests/smoke/10-smoke-keys.sh
 #
-# Exit codes:
-#   0 — all assertions passed
-#   1 — at least one assertion failed (operator gets the full report)
-#   2 — pre-flight failed (curl/jq missing, server unreachable)
+# The defaults, http://localhost:8081 and dev-token, are node 1 of the
+# local cluster started by `make start-dev-scaled`.
+#
+# Exit status: 0 when every check passed, 1 when at least one failed,
+# 2 when curl or jq is missing or the cache cannot be reached.
 
 set -euo pipefail
 

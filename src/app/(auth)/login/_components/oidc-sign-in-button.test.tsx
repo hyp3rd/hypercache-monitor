@@ -2,17 +2,6 @@ import { describe, expect, it, vi } from "vitest";
 import { fireEvent, render, screen } from "@testing-library/react";
 import { OidcSignInButton } from "./oidc-sign-in-button";
 
-/**
- * Pins the OIDC sign-in button's call into auth.js v5's
- * client `signIn` helper:
- *   - clicked → signIn("oidc", { callbackUrl })
- *   - the callbackUrl encodes the cluster id so the post-
- *     callback handler knows which cluster to bind
- *
- * A regression in the callbackUrl (missing cluster, wrong path,
- * raw unencoded id) would break the OIDC flow at the post-IdP
- * redirect step — no E2E without this gate.
- */
 const signInMock = vi.fn();
 vi.mock("next-auth/react", () => ({
   signIn: (...args: unknown[]) => signInMock(...args),
@@ -38,7 +27,7 @@ describe("OidcSignInButton", () => {
     render(
       <OidcSignInButton
         providerName="Acme SSO"
-        preselectedClusterId="prod-east"
+        clusterId="prod-east"
       />,
     );
     fireEvent.click(screen.getByRole("button"));
@@ -56,7 +45,7 @@ describe("OidcSignInButton", () => {
     render(
       <OidcSignInButton
         providerName="X"
-        preselectedClusterId="weird id&with=chars"
+        clusterId="weird id&with=chars"
       />,
     );
     fireEvent.click(screen.getByRole("button"));

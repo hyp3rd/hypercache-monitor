@@ -3,17 +3,9 @@ import {
   bytesToBlob,
   decodeBase64,
   decodeUtf8,
+  formatJson,
   toHexDump,
 } from "./value-decode";
-
-/**
- * Pure-function tests for the value-decode helpers. The
- * Single-Key Inspector renders cache values across four
- * representations (Text, Hex, Base64, Download), all of
- * which feed off these primitives. Coverage here is what
- * keeps the inspector's value display honest when payloads
- * cross the binary / text boundary.
- */
 
 describe("decodeBase64", () => {
   it("decodes a vanilla ASCII payload", () => {
@@ -89,5 +81,22 @@ describe("bytesToBlob", () => {
   it("honors a custom mime type", () => {
     const blob = bytesToBlob(new Uint8Array(), "text/plain");
     expect(blob.type).toBe("text/plain");
+  });
+});
+
+describe("formatJson", () => {
+  it("indents an object or an array", () => {
+    expect(formatJson('{"id":1,"tags":["a","b"]}')).toBe(
+      '{\n  "id": 1,\n  "tags": [\n    "a",\n    "b"\n  ]\n}',
+    );
+    expect(formatJson("[1,2]")).toBe("[\n  1,\n  2\n]");
+  });
+
+  it("returns null for text that is not a JSON object or array", () => {
+    expect(formatJson("hello")).toBeNull();
+    expect(formatJson("42")).toBeNull();
+    expect(formatJson('"quoted"')).toBeNull();
+    expect(formatJson("{broken")).toBeNull();
+    expect(formatJson("")).toBeNull();
   });
 });

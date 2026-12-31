@@ -1,23 +1,8 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
-/**
- * Pins the activeSession bridge for OIDC token refresh:
- *
- *   - `source: "static"` sessions return the iron-session-stored
- *     token unchanged. The bridge does not consult auth.js.
- *   - `source: "oidc"` sessions overlay the iron-session-stored
- *     token with auth.js's current accessToken (which the jwt
- *     callback refreshes against the IdP automatically).
- *   - `source: "oidc"` + `error: "RefreshAccessTokenError"` on the
- *     auth.js session resolves to `null` so the proxy 401s and the
- *     operator gets bounced to /login.
- *   - When OIDC is disabled at the env layer, the bridge skips the
- *     auth.js dynamic import entirely.
- *
- * These cover the contract the proxy depends on — without them, a
- * regression in oidc.ts could silently leave operators with stale
- * tokens that 401 mid-flight against the cache.
- */
+// `activeSession` for the two kinds of session: a pasted token comes back
+// as stored, and a session from the identity provider takes its token
+// from auth.js on every call.
 
 const VALID_SECRET = "x".repeat(48);
 
@@ -128,10 +113,7 @@ describe("activeSession bridge", () => {
   });
 
   it("returns null when source=oidc and auth.js has no accessToken (auth.js cookie expired/cleared)", async () => {
-    // The OIDC oidc-callback handler stores an empty token in
-    // iron-session for OIDC sources — the live token comes from
-    // auth.js's bridge. If auth.js has no session, we have NO
-    // usable token: bouncing to /login is the correct shape.
+    // An OIDC session stores no token of its own.
     setOIDCEnv();
     sessionData.activeClusterId = "default";
     sessionData.sessions = {
@@ -151,10 +133,7 @@ describe("activeSession bridge", () => {
   });
 
   it("when OIDC is disabled at env layer for an OIDC-sourced binding, returns null (orphaned session)", async () => {
-    // Disabling OIDC mid-flight (e.g., env reload) leaves any
-    // OIDC-sourced binding without a live-token source. The stored
-    // token is empty by design (size guard), so we return null and
-    // the operator gets bounced to /login.
+    // With OIDC switched off there is nowhere to get the token from.
     clearOIDCEnv();
     process.env.NEXT_PHASE = "";
     process.env.HYPERCACHE_API_URL = "http://cache:8080";

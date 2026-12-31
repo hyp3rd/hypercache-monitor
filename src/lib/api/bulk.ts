@@ -1,54 +1,32 @@
 import { z } from "zod";
+import { readApiError } from "./errors";
 import { apiPath } from "./keys";
 
-/**
- * Hand-written zod-typed wrapper for the HyperCache **client
- * API** batch endpoints (port 8080):
- *
- *   POST /v1/cache/batch/get     → { keys: string[] } → results[]
- *   POST /v1/cache/batch/put     → { items: BatchPutItem[] } → results[]
- *   POST /v1/cache/batch/delete  → { keys: string[] } → results[]
- *
- * Per-item granularity: each result carries `error` / `code`
- * when an individual key fails; the batch as a whole is 200 OK
- * unless the request didn't parse. The UI MUST render
- * mixed-success batches — assuming "all-or-nothing" hides
- * failures.
- *
- * Wire shapes mirror `cmd/hypercache-server/main.go` (the
- * batchGetResult / batchPutItem / batchPutResult /
- * batchDeleteResult Go structs). The schemas accept `passthrough`
- * on the result types so a future field on the Go side surfaces
- * in the UI without a parse failure.
- */
-
-// ---- Request types ---------------------------------------------------
+// The client API's batch routes. A batch answers 200 with one result per
+// item; an item that failed carries its own `error` and `code`, so a batch
+// is rarely all-or-nothing.
 
 export interface BatchPutItem {
   key: string;
   value: string;
-  /** "base64" for binary payloads; absent (or any other value) treats `value` as UTF-8. */
+  /** Set for binary values; otherwise `value` is taken as UTF-8 text. */
   value_encoding?: "base64";
-  /** Time-to-live in milliseconds; 0/absent = no TTL. */
+  /** Zero or absent stores without expiry. */
   ttl_ms?: number;
 }
 
-// ---- Response schemas -----------------------------------------------
-
-export const batchGetResultSchema = z
-  .object({
-    key: z.string(),
-    found: z.boolean(),
-    value: z.string().optional(),
-    value_encoding: z.string().optional(),
-    ttl_ms: z.number().int().nonnegative().optional(),
-    expires_at: z.string().optional(),
-    version: z.number().int().nonnegative().optional(),
-    origin: z.string().optional(),
-    last_updated: z.string().optional(),
-    owners: z.array(z.string()).optional(),
-  })
-  .passthrough();
+export const batchGetResultSchema = z.looseObject({
+  key: z.string(),
+  found: z.boolean(),
+  value: z.string().optional(),
+  value_encoding: z.string().optional(),
+  ttl_ms: z.number().int().nonnegative().optional(),
+  expires_at: z.string().optional(),
+  version: z.number().int().nonnegative().optional(),
+  origin: z.string().optional(),
+  last_updated: z.string().optional(),
+  owners: z.array(z.string()).optional(),
+});
 export type BatchGetResult = z.infer<typeof batchGetResultSchema>;
 
 export const batchGetResponseSchema = z.object({
@@ -57,16 +35,14 @@ export const batchGetResponseSchema = z.object({
 });
 export type BatchGetResponse = z.infer<typeof batchGetResponseSchema>;
 
-export const batchPutResultSchema = z
-  .object({
-    key: z.string(),
-    stored: z.boolean(),
-    bytes: z.number().int().nonnegative().optional(),
-    owners: z.array(z.string()).optional(),
-    error: z.string().optional(),
-    code: z.string().optional(),
-  })
-  .passthrough();
+export const batchPutResultSchema = z.looseObject({
+  key: z.string(),
+  stored: z.boolean(),
+  bytes: z.number().int().nonnegative().optional(),
+  owners: z.array(z.string()).optional(),
+  error: z.string().optional(),
+  code: z.string().optional(),
+});
 export type BatchPutResult = z.infer<typeof batchPutResultSchema>;
 
 export const batchPutResponseSchema = z.object({
@@ -75,15 +51,13 @@ export const batchPutResponseSchema = z.object({
 });
 export type BatchPutResponse = z.infer<typeof batchPutResponseSchema>;
 
-export const batchDeleteResultSchema = z
-  .object({
-    key: z.string(),
-    deleted: z.boolean(),
-    owners: z.array(z.string()).optional(),
-    error: z.string().optional(),
-    code: z.string().optional(),
-  })
-  .passthrough();
+export const batchDeleteResultSchema = z.looseObject({
+  key: z.string(),
+  deleted: z.boolean(),
+  owners: z.array(z.string()).optional(),
+  error: z.string().optional(),
+  code: z.string().optional(),
+});
 export type BatchDeleteResult = z.infer<typeof batchDeleteResultSchema>;
 
 export const batchDeleteResponseSchema = z.object({
@@ -92,71 +66,37 @@ export const batchDeleteResponseSchema = z.object({
 });
 export type BatchDeleteResponse = z.infer<typeof batchDeleteResponseSchema>;
 
-// ---- Error envelope (proxy-side error responses) ---------------------
+/** The cache refuses a batch of more than this many items. */
+export const MAX_BATCH_ITEMS = 10_000;
 
-const errorEnvelope = z.object({ error: z.string(), code: z.string() });
-
-export class BulkApiError extends Error {
-  constructor(
-    message: string,
-    public status: number,
-    public code?: string,
-  ) {
-    super(message);
-    this.name = "BulkApiError";
-  }
-}
-
-// ---- Fetchers --------------------------------------------------------
-
-/**
- * Sends a batch-get request for the supplied keys. Returns the
- * full response (results + node). Caller is responsible for
- * chunking large key lists — see `src/lib/bulk/chunk.ts`.
- */
-export async function batchGet(
+export function batchGet(
   clusterId: string,
   keys: string[],
 ): Promise<BatchGetResponse> {
-  return postJson(
-    clusterId,
-    ["v1", "cache", "batch", "get"],
-    { keys },
-    batchGetResponseSchema,
-  );
+  return postBatch(clusterId, "get", { keys }, batchGetResponseSchema);
 }
 
-export async function batchPut(
+export function batchPut(
   clusterId: string,
   items: BatchPutItem[],
 ): Promise<BatchPutResponse> {
-  return postJson(
-    clusterId,
-    ["v1", "cache", "batch", "put"],
-    { items },
-    batchPutResponseSchema,
-  );
+  return postBatch(clusterId, "put", { items }, batchPutResponseSchema);
 }
 
-export async function batchDelete(
+export function batchDelete(
   clusterId: string,
   keys: string[],
 ): Promise<BatchDeleteResponse> {
-  return postJson(
-    clusterId,
-    ["v1", "cache", "batch", "delete"],
-    { keys },
-    batchDeleteResponseSchema,
-  );
+  return postBatch(clusterId, "delete", { keys }, batchDeleteResponseSchema);
 }
 
-async function postJson<T>(
+async function postBatch<T>(
   clusterId: string,
-  segments: string[],
+  op: "get" | "put" | "delete",
   body: unknown,
-  schema: z.ZodSchema<T>,
+  schema: z.ZodType<T>,
 ): Promise<T> {
-  const response = await fetch(apiPath(clusterId, ...segments), {
+  const response = await fetch(apiPath(clusterId, "v1", "cache", "batch", op), {
     method: "POST",
     headers: { "content-type": "application/json", accept: "application/json" },
     credentials: "same-origin",
@@ -164,19 +104,12 @@ async function postJson<T>(
     body: JSON.stringify(body),
   });
 
-  if (!response.ok) {
-    const json = await response.json().catch(() => ({}));
-    const env = errorEnvelope.safeParse(json);
-    const message = env.success ? env.data.error : `HTTP ${response.status}`;
-    const code = env.success ? env.data.code : undefined;
-    throw new BulkApiError(message, response.status, code);
-  }
+  if (!response.ok) throw await readApiError(response);
 
-  const json = await response.json();
-  const parsed = schema.safeParse(json);
+  const parsed = schema.safeParse(await response.json());
   if (!parsed.success) {
     throw new Error(
-      `bulk response shape mismatch at ${segments.join("/")}: ${parsed.error.message}`,
+      `The cache's answer for batch ${op} is not in the expected format: ${z.prettifyError(parsed.error)}`,
     );
   }
   return parsed.data;

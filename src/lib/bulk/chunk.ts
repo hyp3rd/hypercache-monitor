@@ -1,64 +1,34 @@
-/**
- * Streaming chunked-request helper for the bulk surface.
- *
- * Splits an input array into fixed-size chunks, calls the
- * supplied fetcher serially per chunk, and pushes each chunk's
- * results to the caller via `onChunkResults` *as they arrive*.
- *
- * Why serial and not parallel: the cache's batch endpoints
- * touch many keys per request and are I/O-bound on the cluster
- * side. Firing 5 chunks in parallel doesn't help wall-clock by
- * much (the cache serializes work at some point) but it does
- * make the operator's progress UX harder to reason about (rates
- * jitter, partial-failure attribution gets ambiguous). Serial
- * is the right default; if a future "go fast" mode wants
- * parallel, it's a small wrapper away.
- *
- * Why streaming rather than collect-and-return: a 5K-item put
- * fans out as 5 chunks of 1K. Streaming lets the `<DataTable>`
- * paint the first 1K rows after ~200ms instead of staring at a
- * spinner for ~1s.
- */
+// Runs a large batch as a series of smaller requests, handing each
+// request's results to the caller as it returns.
+//
+// One request at a time on purpose: the progress reported is then exact,
+// and a failure belongs to one known chunk.
 
 export const DEFAULT_CHUNK_SIZE = 1000;
 
 export interface ChunkProgress {
-  /** 1-based index of the chunk just completed. */
+  /** Starts at 1: the chunk that just finished. */
   chunkIndex: number;
-  /** Total number of chunks for this run. */
   totalChunks: number;
-  /** Cumulative count of items processed so far (across all completed chunks). */
+  /** Items sent so far, over all finished chunks. */
   itemsProcessed: number;
-  /** Total input items. */
   itemsTotal: number;
 }
 
 export interface RunChunkedOptions<TItem, TResult> {
-  /**
-   * The full input list. Empty list resolves immediately with
-   * an empty result and a single 0/0 progress tick — caller
-   * decides whether to render the "no items" empty state.
-   */
+  /** An empty list resolves at once, after one progress call of 0 of 0. */
   items: readonly TItem[];
-  /** Items per request. Defaults to 1000 (matches the original B3 plan). */
+  /** Items per request. Defaults to 1000. */
   chunkSize?: number;
-  /**
-   * Issues one batch request for this slice. The implementation
-   * is endpoint-specific (batch/get vs batch/put vs batch/delete)
-   * and returns whatever per-item result shape that endpoint
-   * produces.
-   */
+  /** Sends one chunk and returns that request's results. */
   fetcher: (chunk: TItem[]) => Promise<TResult[]>;
-  /** Called after each successful chunk with the new result rows. */
+  /** Called after each chunk that succeeded, with its results. */
   onChunkResults?: (rows: TResult[]) => void;
-  /** Called after each chunk (success OR throw) with progress meta. */
+  /** Called after each chunk that succeeded, with the totals so far. */
   onProgress?: (progress: ChunkProgress) => void;
   /**
-   * AbortSignal for cancellation. Aborting after a chunk completes
-   * stops the loop *before* the next request fires; we don't
-   * forward the signal into `fetcher` itself — callers that need
-   * to cancel an in-flight request should plumb their own signal
-   * through their fetch closure.
+   * Stops the run before the next request. A request already under way is
+   * not interrupted: the signal is not passed to `fetcher`.
    */
   signal?: AbortSignal;
 }
@@ -66,18 +36,15 @@ export interface RunChunkedOptions<TItem, TResult> {
 export interface ChunkedRunResult<TResult> {
   results: TResult[];
   /**
-   * `true` when the loop completed normally; `false` when
-   * `signal.aborted` halted it early. Partial `results` are
-   * always populated for completed chunks regardless.
+   * False when the signal stopped the run early; `results` then holds
+   * what the finished chunks returned.
    */
   completed: boolean;
 }
 
 /**
- * Splits `items` into chunks of `chunkSize`, calls `fetcher`
- * serially per chunk, accumulates and streams results. Errors
- * from `fetcher` propagate — the caller catches them and
- * decides whether to retry or surface to the operator.
+ * Sends `items` in chunks, one request at a time. An error from `fetcher`
+ * ends the run and is thrown to the caller.
  */
 export async function runChunked<TItem, TResult>(
   opts: RunChunkedOptions<TItem, TResult>,

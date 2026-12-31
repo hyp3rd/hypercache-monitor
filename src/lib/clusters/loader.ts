@@ -4,49 +4,24 @@ import "server-only";
 import { z } from "zod";
 import type { Cluster } from "./types";
 
-/**
- * Cluster registry loader — Phase C1.
- *
- * Two paths, picked at boot:
- *
- *   1. **YAML file** — `HYPERCACHE_MONITOR_CLUSTERS` points at a
- *      file. Parsed once into `Record<string, Cluster>`. Format
- *      is map-keyed-by-cluster-id (see `clusters.example.yaml`).
- *
- *   2. **Env-var fallback** — when no YAML path is configured
- *      AND `HYPERCACHE_API_URL` + `HYPERCACHE_MGMT_URL` are set,
- *      synthesize a single-entry `default` cluster. Preserves
- *      Phase A / B single-cluster deployments unchanged.
- *
- * If both are configured, YAML wins (with a warning logged at
- * boot — operators get a clear signal that the env vars are
- * being shadowed). If neither is configured, fail-fast at boot.
- *
- * Read-once-cache-forever: the file is parsed on first call and
- * cached. Operators restart the process to pick up cluster
- * config changes — same shape as every other env-driven
- * setting in the codebase.
- *
- * Why "server-only": YAML parsing pulls js-yaml; it's a server-
- * side concern. The browser receives only the projected list
- * (`ClusterListItem`) via server components.
- */
+// Where the list of clusters comes from: a YAML file named by
+// HYPERCACHE_MONITOR_CLUSTERS (see `clusters.example.yaml`), or else a
+// single cluster called "default" built from HYPERCACHE_API_URL and
+// HYPERCACHE_MGMT_URL. The file wins when both are set, and loading fails
+// when neither is.
 
 export const DEFAULT_CLUSTER_ID = "default";
 
-// Hostname character set — bare hostname only (no scheme, no port,
-// no path). Tighter than RFC 1123 because we use the value purely
-// for case-insensitive equality against the request `Host` header
-// and any garbage character would never match anyway.
+// A bare hostname: no scheme, port or path. The value is only ever
+// compared with the lowercased Host header.
 const hostnameRegex = /^[a-z0-9.-]+$/;
 
 const clusterEntrySchema = z.object({
   name: z.string().min(1, "cluster name is required"),
   apiBaseUrl: z.string().url("apiBaseUrl must be a valid URL"),
   mgmtBaseUrl: z.string().url("mgmtBaseUrl must be a valid URL"),
-  // Phase C2: optional hostname allowlist. Used only by the /login
-  // server component to preselect the cluster matching the request's
-  // Host header. Never consulted in auth gates.
+  // Hostnames under which the sign-in page preselects this cluster. A
+  // default for the form; it plays no part in authentication.
   hosts: z
     .array(
       z
@@ -62,9 +37,8 @@ const clusterEntrySchema = z.object({
 
 const clustersFileSchema = z
   .record(
-    // Cluster IDs must be URL-safe — they appear in proxy paths
-    // (`/api/clusters/[clusterId]/...`). Restricted character set
-    // catches typos early.
+    // A cluster ID appears in URL paths (`/api/clusters/<id>/...`), so it
+    // is limited to characters that are safe there.
     z
       .string()
       .min(1, "cluster id cannot be empty")
@@ -75,11 +49,8 @@ const clustersFileSchema = z
     message: "clusters file must define at least one cluster",
   })
   .superRefine((map, ctx) => {
-    // Cross-cluster duplicate-host detection. Phase C2 routes the
-    // /login default by Host header; ambiguous hosts make that
-    // behavior undefined. Reject at parse time so the operator
-    // sees a loud failure rather than a confusing UX where the
-    // cluster preselected on a host depends on object key order.
+    // A host claimed by two clusters would make the preselected cluster
+    // depend on the order of the file.
     const seen = new Map<string, string>();
     for (const [clusterId, entry] of Object.entries(map)) {
       for (const host of entry.hosts ?? []) {
@@ -108,23 +79,16 @@ interface LoaderInput {
   clustersPath: string | undefined;
   apiUrl: string | undefined;
   mgmtUrl: string | undefined;
-  /** Logger for boot-time warnings. Test seam — defaults to console.warn. */
+  /** Receives warnings. Defaults to console.warn. */
   warn?: (message: string) => void;
-  /** File reader. Test seam — defaults to fs.readFileSync. */
+  /** Reads the file. Defaults to fs.readFileSync. */
   readFile?: (path: string) => string;
 }
 
 /**
- * Loads the cluster registry from the configured source. Returns
- * a frozen map so accidental mutation downstream throws loudly.
- *
- * Throws `ClusterLoaderError` on:
- *   - YAML parse failure
- *   - Schema validation failure (zod)
- *   - Missing file (when path is set)
- *   - Neither YAML nor env vars configured
- *
- * Pure (modulo `readFile`/`warn` seams) so it tests cleanly.
+ * Loads the clusters and returns them frozen. Throws `ClusterLoaderError`
+ * when the file cannot be read or parsed, when it does not match the
+ * schema, or when nothing is configured.
  */
 export function loadClusters(input: LoaderInput): Record<string, Cluster> {
   const { clustersPath, apiUrl, mgmtUrl } = input;
@@ -195,8 +159,7 @@ function parseYamlFile(
     );
   }
 
-  // Project each entry to the full `Cluster` shape (id is the
-  // map key, not duplicated as a field in the YAML).
+  // The file keys clusters by ID; a Cluster carries its ID as a field.
   const out: Record<string, Cluster> = {};
   for (const [id, entry] of Object.entries(parsed.data)) {
     out[id] = { id, ...entry };

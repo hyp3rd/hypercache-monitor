@@ -1,12 +1,10 @@
 import { describe, expect, it } from "vitest";
-import { configSchema, distMetricsSchema, statsSchema } from "./metrics";
-
-/**
- * Fixture-driven schema tests. The wire shapes here are copied
- * verbatim from a live cluster's responses (`curl :8081/config`,
- * `:8081/stats`, `:8081/dist/metrics`) so a Go-side rename
- * surfaces here as a parse failure rather than UI breakage.
- */
+import {
+  configSchema,
+  DIST_METRIC_NAMES,
+  distMetricsSchema,
+  statsSchema,
+} from "./metrics";
 
 describe("configSchema", () => {
   it("parses the single-node minimal shape (no dist fields)", () => {
@@ -77,7 +75,61 @@ describe("statsSchema", () => {
     };
     const parsed = statsSchema.parse(wire);
     expect(Object.keys(parsed)).toEqual(["cache.get", "cache.set"]);
-    expect(parsed["cache.get"]?.Mean).toBe(1.5);
+    expect(parsed["cache.get"]?.mean).toBe(1.5);
+  });
+
+  it("reads the kind and the current value of an entry", () => {
+    const parsed = statsSchema.parse({
+      item_count: {
+        Kind: "gauge",
+        Value: 185,
+        Mean: 185,
+        Median: 0,
+        Min: 185,
+        Max: 185,
+        Count: 1,
+        Sum: 185,
+        Variance: 0,
+      },
+      expiration_loop_duration: {
+        Kind: "timing",
+        Value: 255750,
+        Values: [255750],
+        Mean: 255750,
+        Median: 255750,
+        Min: 255750,
+        Max: 255750,
+        Count: 1,
+        Sum: 255750,
+        Variance: 0,
+      },
+    });
+    expect(parsed["item_count"]).toMatchObject({ kind: "gauge", value: 185 });
+    expect(parsed["expiration_loop_duration"]).toMatchObject({
+      kind: "timing",
+      value: 255750,
+      mean: 255750,
+      count: 1,
+    });
+  });
+
+  it("reads an entry of a cache that sends no kind as unknown", () => {
+    const parsed = statsSchema.parse({
+      "cache.get": {
+        Mean: 1.5,
+        Median: 1,
+        Min: 0,
+        Max: 9,
+        Count: 4,
+        Sum: 6,
+        Variance: 0.2,
+      },
+    });
+    expect(parsed["cache.get"]).toMatchObject({
+      kind: "unknown",
+      value: null,
+      max: 9,
+    });
   });
 
   it("parses an empty map (no metrics registered yet)", () => {
@@ -105,90 +157,116 @@ describe("statsSchema", () => {
   });
 });
 
-const distMetricsFixture = {
-  ForwardGet: 100,
-  ForwardSet: 50,
-  ForwardRemove: 5,
-  ReplicaFanoutSet: 150,
-  ReplicaFanoutRemove: 15,
-  ReplicaGetMiss: 3,
-  ReadRepair: 2,
-  ReadRepairBatched: 1,
+// One node's answer from a five-node cluster.
+const wire = {
+  ForwardGet: 6,
+  ForwardSet: 484,
+  ForwardRemove: 3,
+  ReplicaFanoutSet: 1430,
+  ReplicaFanoutRemove: 8,
+  ReadRepair: 0,
+  ReadRepairBatched: 0,
   ReadRepairCoalesced: 0,
-  HeartbeatSuccess: 5000,
-  HeartbeatFailure: 12,
-  IndirectProbeSuccess: 4,
-  IndirectProbeFailure: 1,
+  ReplicaGetMiss: 0,
+  HeartbeatSuccess: 1624,
+  HeartbeatFailure: 0,
+  IndirectProbeSuccess: 0,
+  IndirectProbeFailure: 0,
   IndirectProbeRefuted: 0,
-  WriteAcks: 200,
-  WriteAttempts: 200,
-  WriteQuorumFailures: 0,
-  WriteForwardPromotion: 0,
   Drains: 0,
-  NodesSuspect: 1,
+  NodesSuspect: 0,
   NodesDead: 0,
   NodesRemoved: 0,
-  VersionConflicts: 7,
-  VersionTieBreaks: 2,
-  ReadPrimaryPromote: 1,
-  MembershipVersion: 42,
-  MembersAlive: 4,
-  MembersSuspect: 1,
-  MembersDead: 0,
-  HintedQueued: 30,
-  HintedReplayed: 25,
+  VersionConflicts: 0,
+  VersionTieBreaks: 0,
+  ReadPrimaryPromote: 0,
+  HintedQueued: 0,
+  HintedReplayed: 0,
   HintedExpired: 0,
-  HintedDropped: 1,
+  HintedDropped: 0,
   HintedGlobalDropped: 0,
-  HintedBytes: 4096,
-  MigrationHintQueued: 4,
-  MigrationHintReplayed: 4,
+  HintedBytes: 0,
+  MigrationHintQueued: 0,
+  MigrationHintReplayed: 0,
   MigrationHintExpired: 0,
   MigrationHintDropped: 0,
-  MigrationHintLastAgeNanos: 1_200_000,
-  MerkleSyncs: 10,
-  MerkleKeysPulled: 8,
-  MerkleBuildNanos: 1_500_000,
-  MerkleDiffNanos: 800_000,
-  MerkleFetchNanos: 2_000_000,
-  AutoSyncLoops: 50,
-  AutoSyncCleanTicks: 12,
-  AutoSyncBackoffFactor: 1,
-  LastAutoSyncNanos: 5_000_000,
+  MigrationHintLastAgeNanos: 0,
+  MerkleSyncs: 54,
+  MerkleKeysPulled: 0,
+  MerkleBuildNanos: 209500,
+  MerkleDiffNanos: 209,
+  MerkleFetchNanos: 934584,
+  AutoSyncLoops: 13,
+  LastAutoSyncNanos: 5808333,
   LastAutoSyncError: "",
-  TombstonesActive: 12,
-  TombstonesPurged: 88,
+  AutoSyncCleanTicks: 0,
+  AutoSyncBackoffFactor: 0,
   ChaosDrops: 0,
   ChaosLatencies: 0,
-  RebalancedKeys: 100,
-  RebalanceBatches: 5,
-  RebalanceThrottle: 1,
-  RebalanceLastNanos: 1_500_000,
-  RebalancedReplicaDiff: 30,
+  TombstonesActive: 4,
+  TombstonesPurged: 0,
+  Evictions: 0,
+  EvictionsFromPeers: 0,
+  WriteQuorumFailures: 0,
+  RefusedClusterTooSmall: 0,
+  WriteAcks: 1812,
+  WriteAttempts: 604,
+  WriteForwardPromotion: 0,
+  WriteApplyRefused: 0,
+  RebalancedKeys: 0,
+  RebalanceBatches: 0,
+  RebalanceThrottle: 0,
+  RebalanceLastNanos: 127583,
+  RebalanceScans: 6,
+  RebalancedReplicaDiff: 0,
   RebalanceReplicaDiffThrottle: 0,
-  RebalancedPrimary: 70,
+  RebalancedPrimary: 0,
+  MembershipVersion: 9,
+  MembersAlive: 5,
+  MembersSuspect: 0,
+  MembersDead: 0,
+  MembersLeft: 0,
 };
 
 describe("distMetricsSchema", () => {
-  it("transforms PascalCase wire fields to camelCase", () => {
-    const parsed = distMetricsSchema.parse(distMetricsFixture);
-    expect(parsed.forwardGet).toBe(100);
-    expect(parsed.heartbeatSuccess).toBe(5000);
+  it("keeps every number under the cache's own name", () => {
+    const parsed = distMetricsSchema.parse(wire);
+    expect(parsed.values.ForwardSet).toBe(484);
+    expect(parsed.values.WriteAcks).toBe(1812);
+    expect(parsed.values.Evictions).toBe(0);
+    expect(parsed.values.MembersLeft).toBe(0);
     expect(parsed.lastAutoSyncError).toBe("");
-    expect(parsed.membershipVersion).toBe(42);
+    expect(parsed.missing).toEqual([]);
   });
 
-  it("preserves zero values rather than dropping them", () => {
-    const parsed = distMetricsSchema.parse({
-      ...distMetricsFixture,
-      ForwardGet: 0,
-    });
-    expect(parsed.forwardGet).toBe(0);
+  it("knows every metric the cache reports today", () => {
+    const known = new Set<string>(DIST_METRIC_NAMES);
+    const numeric = Object.entries(wire)
+      .filter(([, value]) => typeof value === "number")
+      .map(([name]) => name);
+    expect(numeric.filter((name) => !known.has(name))).toEqual([]);
   });
 
-  it("preserves the LastAutoSyncError string when present", () => {
+  it("names a metric the cache does not report and reads it as zero", () => {
+    const older = Object.fromEntries(
+      Object.entries(wire).filter(
+        ([name]) => name !== "Evictions" && name !== "RebalanceScans",
+      ),
+    );
+    const parsed = distMetricsSchema.parse(older);
+    expect(parsed.missing.toSorted()).toEqual(["Evictions", "RebalanceScans"]);
+    expect(parsed.values.Evictions).toBe(0);
+  });
+
+  it("keeps a metric this version has no name for", () => {
+    const parsed = distMetricsSchema.parse({ ...wire, GossipRounds: 7 });
+    expect(parsed.values["GossipRounds"]).toBe(7);
+    expect(parsed.missing).toEqual([]);
+  });
+
+  it("keeps the last anti-entropy error", () => {
     const parsed = distMetricsSchema.parse({
-      ...distMetricsFixture,
+      ...wire,
       LastAutoSyncError: "merkle peer 192.0.2.5:7950 unreachable",
     });
     expect(parsed.lastAutoSyncError).toBe(
@@ -196,17 +274,12 @@ describe("distMetricsSchema", () => {
     );
   });
 
-  it("rejects negative counters (catches client/server clock-skew bugs)", () => {
-    expect(() =>
-      distMetricsSchema.parse({ ...distMetricsFixture, ForwardGet: -1 }),
-    ).toThrow();
-  });
-
-  it("rejects responses missing fields rather than silently defaulting", () => {
-    const partial = { ...distMetricsFixture } as Partial<
-      typeof distMetricsFixture
-    >;
-    delete partial.HeartbeatSuccess;
-    expect(() => distMetricsSchema.parse(partial)).toThrow();
+  it("rejects a negative or non-numeric value for a known metric", () => {
+    expect(
+      distMetricsSchema.safeParse({ ...wire, ForwardGet: -1 }).success,
+    ).toBe(false);
+    expect(
+      distMetricsSchema.safeParse({ ...wire, ForwardGet: "12" }).success,
+    ).toBe(false);
   });
 });

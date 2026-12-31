@@ -1,37 +1,30 @@
 #!/usr/bin/env bash
-# Smoke test for the HyperCache management HTTP endpoints. Hits a
-# live cache server's mgmt port (default 8081 on the host, mapped
-# to the cluster's :8081 in docker-compose.cluster.yml). The
-# monitor's Topology, Metrics, and Auth-posture pages all consume
-# this surface; drift here surfaces as a 502 or zod parse failure
-# in those pages.
+# Smoke test for the cache's management endpoints, called directly on a
+# running cache and not through the monitor. It checks that the cache
+# answers in the format src/lib/api/mgmt.ts and src/lib/api/metrics.ts
+# read. It only reads: it never calls /evict, /trigger-expiration or
+# /clear.
 #
-# What's covered:
-#   1. GET /health                  — operator-facing liveness
-#   2. GET /stats                   — per-name stats (read-only)
-#   3. GET /config                  — cache configuration
-#   4. GET /dist/metrics            — distributed counters
-#   5. GET /dist/owners?key=foo     — ring lookup for a key
-#   6. GET /cluster/members         — SWIM membership
-#   7. GET /cluster/ring            — vnode → owner mapping
-#   8. GET /cluster/heartbeat       — heartbeat probe metrics
-#
-# Read-only by design — this script never POSTs to /evict /clear
-# /trigger-expiration. Those mutating endpoints are admin-gated
-# (Phase C) and live-test scope is tracked separately.
+#   1. GET /health
+#   2. GET /stats
+#   3. GET /config
+#   4. GET /dist/metrics
+#   5. GET /dist/owners?key=...
+#   6. GET /cluster/members
+#   7. GET /cluster/ring
+#   8. GET /cluster/heartbeat
 #
 # Usage:
-#   ./scripts/smoke-mgmt.sh
-#   HYPERCACHE_MGMT_URL=http://cache-1:8081 HYPERCACHE_TOKEN=admin-tok ./scripts/smoke-mgmt.sh
+#   make smoke-mgmt
+#   HYPERCACHE_MGMT_URL=http://cache-1:8081 HYPERCACHE_TOKEN=... \
+#     ./scripts/tests/smoke/30-smoke-mgmt.sh
 #
-# NOTE: env var name is `HYPERCACHE_MGMT_URL` (not API_URL — this
-# script targets the mgmt listener, which the cache binds on a
-# different port from the client API).
+# The address is the management listener's, not the client API's. The
+# defaults, http://localhost:9081 and dev-token, are node 1 of the local
+# cluster started by `make start-dev-scaled`.
 #
-# Exit codes:
-#   0 — all assertions passed
-#   1 — at least one assertion failed (operator gets the full report)
-#   2 — pre-flight failed (curl/jq missing, server unreachable)
+# Exit status: 0 when every check passed, 1 when at least one failed,
+# 2 when curl or jq is missing or the cache cannot be reached.
 
 set -euo pipefail
 

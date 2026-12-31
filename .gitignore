@@ -221,3 +221,10 @@ tags
 #!! ERROR: .dockerignore is undefined. Use list command to see defined gitignore types !!#
 
 # End of https://www.toptal.com/developers/gitignore/api/.dockerignore
+
+### This project ###
+# Playwright output
+/test-results/
+/playwright-report/
+# Written by Next on every build
+next-env.d.ts

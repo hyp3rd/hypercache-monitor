@@ -7,53 +7,24 @@ import {
 } from "node:http";
 import { STUB_VALID_TOKEN } from "./cache-stub";
 
-// jose v6 dropped KeyLike in favour of WebCrypto's CryptoKey
-// (server side: a node.crypto.KeyObject backed by the same
-// SubtleCrypto handle). Inline the result type so we don't
-// depend on jose re-exporting CryptoKey.
 type GeneratedKey = Awaited<ReturnType<typeof generateKeyPair>>["privateKey"];
 
-/**
- * In-process OIDC IdP stub. Used by Playwright's globalSetup so
- * the OIDC E2E spec can drive a full IdP roundtrip without
- * standing up Keycloak/Auth0 in the test harness.
- *
- * Endpoints:
- *   GET /.well-known/openid-configuration → discovery doc
- *   GET /jwks                              → JWK set (1 RS256 key)
- *   GET /authorize                         → redirects back with `code`
- *   POST /token                            → returns { id_token, access_token }
- *
- * Auth model:
- *   - The IdP uses a hardcoded "session" — every operator that
- *     hits /authorize gets the same identity. No real authentication
- *     UI; the test drives the redirect directly.
- *   - The id_token + access_token are RS256-signed JWTs with `sub`,
- *     `aud`, `iss`, `exp`. The cache's OIDC verifier validates them
- *     against /jwks fetched at discovery time.
- *
- * Why not reuse the cache-stub bearer (STUB_VALID_TOKEN)?
- *   The OIDC test exercises the /v1/me path the cache stub
- *   already gates on STUB_VALID_TOKEN. To keep the gate happy
- *   while still issuing a JWT-shaped token, this stub returns
- *   STUB_VALID_TOKEN as the access_token (the cache stub doesn't
- *   verify JWT signatures — it gates on the literal string).
- *   In production, the cache's real OIDC verifier signs-checks
- *   against the IdP's JWKS; we test that path with the cache's
- *   Go-side oidc_test.go suite, not here.
- *
- * Fixed port rationale: same as cache-stub.ts — Playwright's
- * webServer inherits env at spawn time, so the AUTH_OIDC_*
- * URLs in playwright.config.ts must point at a known port.
- */
+// A minimal OpenID Connect identity provider: discovery, keys, an
+// authorize endpoint that answers at once with a code for the same fixed
+// user, and a token endpoint. It lets the suite walk the whole sign-in
+// redirect without a real provider.
+//
+// The access token it issues is the cache stub's token, because the cache
+// stub identifies tokens by their text and does not verify signatures.
+// The port is fixed: the app under test gets the issuer URL through its
+// environment before the stub exists.
 
 export const OIDC_STUB_PORT = 3411;
 export const OIDC_STUB_ISSUER = `http://127.0.0.1:${OIDC_STUB_PORT}`;
 export const OIDC_STUB_CLIENT_ID = "hypercache-monitor-test";
 export const OIDC_STUB_CLIENT_SECRET = "test-client-secret";
 
-// The identity the stub assumes every operator has logged in as.
-// E2E asserts this surfaces in the topbar / iron-session shape.
+/** The user every sign-in resolves to. */
 export const OIDC_STUB_IDENTITY = "ops@oidc.test";
 
 export interface OIDCStubHandle {
@@ -67,9 +38,7 @@ export interface OIDCStubHandle {
 interface ServerState {
   privateKey: GeneratedKey;
   publicJwk: Awaited<ReturnType<typeof exportJWK>>;
-  // Map of issued one-time codes to the redirect URI they were
-  // bound to. `/token` validates the code matches before issuing
-  // tokens — same shape as a real IdP's authorization code grant.
+  /** Issued codes and the redirect URI each is bound to. */
   codes: Map<string, { redirectUri: string; state?: string }>;
 }
 
@@ -86,9 +55,6 @@ export async function startOIDCStub(): Promise<OIDCStubHandle> {
 
   const server = createServer((req, res) => {
     handle(req, res, state).catch((err) => {
-      // Log + 500 so a failure surfaces in the test output rather
-      // than hanging the request. Never expose internals to the
-      // body — tests assert on shapes, not error strings.
       console.error("[oidc-stub] handler error:", err);
       if (!res.headersSent) {
         res.writeHead(500, { "content-type": "application/json" });
@@ -152,10 +118,7 @@ async function handle(
     return;
   }
 
-  // RP-initiated logout endpoint advertised in discovery. Auth.js
-  // calls this on signOut() when end_session_endpoint is set; we
-  // accept it and respond 200 so the best-effort logout path
-  // doesn't surface as an error in the E2E.
+  // auth.js calls the advertised end-session endpoint on sign-out.
   if (req.method === "GET" && url.pathname === "/end-session") {
     res.writeHead(200, { "content-type": "text/plain" });
     res.end("logged out");
@@ -204,9 +167,8 @@ function authorize(res: ServerResponse, url: URL, state: ServerState): void {
     return;
   }
 
-  // Mint a one-time code, bind it to the redirect_uri so /token
-  // can validate the redirect_uri parameter on exchange (same
-  // anti-CSRF rule a real IdP enforces).
+  // The code is bound to the redirect URI, which /token checks, as a
+  // real provider does.
   const code = randomCode();
   state.codes.set(code, { redirectUri, state: requestState });
 
@@ -242,7 +204,7 @@ async function token(
     res.end(JSON.stringify({ error: "invalid_grant" }));
     return;
   }
-  state.codes.delete(code); // one-time use
+  state.codes.delete(code);
 
   const now = Math.floor(Date.now() / 1000);
   const idToken = await new SignJWT({ email: OIDC_STUB_IDENTITY })
@@ -255,11 +217,6 @@ async function token(
     .sign(state.privateKey);
 
   res.writeHead(200, { "content-type": "application/json" });
-  // The access_token returned to the monitor is STUB_VALID_TOKEN
-  // so the existing cache-stub /v1/me probe accepts it. The
-  // production cache uses the real JWT here; the cache-stub's
-  // bearer comparison skips JWT verification (that's covered by
-  // the cache's Go oidc_test.go suite).
   res.end(
     JSON.stringify({
       access_token: STUB_VALID_TOKEN,
@@ -272,9 +229,6 @@ async function token(
 }
 
 function randomCode(): string {
-  // Cryptographic randomness isn't needed for a test stub, but
-  // crypto.randomUUID() is broadly available + collision-free
-  // across the few codes a single E2E run mints.
   return globalThis.crypto.randomUUID();
 }
 

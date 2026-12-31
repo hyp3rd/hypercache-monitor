@@ -2,20 +2,7 @@ import { NextRequest } from "next/server";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { POST } from "./route";
 
-/**
- * Pins the cluster-switch route's three branches:
- *
- *   200 — happy path: known cluster, session exists, activeId flips
- *   400 — unknown cluster id (registry typo / stale tab after
- *         operator removed an entry from clusters.yaml)
- *   401 NEED_LOGIN — known cluster, no session bound; client
- *         must redirect operator to /login?cluster=<id>
- *   400 BAD_REQUEST — body shape rejected by zod
- *
- * Mocks `getSession` directly because iron-session's real impl
- * needs a cookie store; we substitute a hand-rolled object
- * exposing the bits the route actually touches.
- */
+// `getSession` is replaced by a fake with the fields the route touches.
 
 vi.mock("@/lib/auth/session", () => ({ getSession: vi.fn() }));
 
@@ -101,7 +88,7 @@ describe("POST /api/auth/switch-cluster", () => {
     const res = await POST(makeReq({ clusterId: "../../etc/passwd" }));
     expect(res.status).toBe(400);
     expect((await res.json()).code).toBe("BAD_REQUEST");
-    // getCluster must not be invoked with an unsanitized id
+    // The registry is not asked about an ID that failed validation.
     expect(getCluster).not.toHaveBeenCalled();
   });
 
@@ -129,9 +116,8 @@ describe("POST /api/auth/switch-cluster", () => {
     const body = await res.json();
     expect(body.code).toBe("NEED_LOGIN");
     expect(body.clusterId).toBe("prod-eu");
-    // Session must not be touched on the NEED_LOGIN path —
-    // flipping activeClusterId here would strand the proxy
-    // requesting credentials we don't have.
+    // The active cluster must stay as it was: the session has no
+    // credentials for the other one.
     expect(session.activeClusterId).toBe("default");
     expect(session.save).not.toHaveBeenCalled();
   });

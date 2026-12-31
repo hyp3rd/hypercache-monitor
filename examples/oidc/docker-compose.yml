@@ -1,36 +1,16 @@
 ---
-# Self-contained OIDC example. Brings up:
+# The OIDC example: Keycloak, a five-node HyperCache cluster that verifies
+# Keycloak's tokens, and the monitor. Start it with `make start-oidc` from
+# the root of the repository, which checks the prerequisites and builds the
+# images first. README.md in this directory is the guide.
 #
-#   - Keycloak IdP with the hypercache realm pre-imported
-#   - 5-node HyperCache cluster (built from the sibling `../../../hypercache`
-#     cache repo) with OIDC verification enabled alongside the static-
-#     bearer flow
-#   - Next.js Monitor (image pre-built by `make start-oidc`) with the
-#     OIDC sign-in button rendered on /login
+# The browser must resolve `keycloak`: add `127.0.0.1 keycloak` to
+# /etc/hosts.
 #
-# Run via the Make target — `make start-oidc` from the monitor repo
-# root — which encapsulates the prerequisites (sibling cache repo,
-# /etc/hosts entry warning, monitor image build):
-#
-#   make start-oidc
-#
-# Or directly:
-#
-#   docker compose -f docker-compose.yml --project-name hypercache-oidc up -d
-#
-# Why we don't `-f`-merge with the cache repo's docker-compose.cluster.yml:
-# Docker Compose resolves all relative paths against the FIRST -f file's
-# directory, which means `./keycloak/realm.json` from this overlay would
-# silently bind-mount from the cache repo's tree (where it doesn't exist)
-# rather than from this overlay's. The duplication of the 5 cache-node
-# definitions below is the pragmatic cost of keeping this example a
-# single-file, single-command stack.
-#
-# Hostname requirement: add `127.0.0.1 keycloak` to your host /etc/hosts
-# so the browser-side OIDC redirect resolves to the same Keycloak the
-# cache containers reach via Docker DNS. Without it, auth.js shows
-# `?error=Configuration` after clicking the sign-in button. See the
-# README in this directory for the full walkthrough.
+# The cache nodes are defined here instead of merged in from the cache
+# repository's compose file. Compose resolves relative paths against the
+# directory of the first file given, so a merge would look for
+# ./keycloak/realm.json in the cache repository.
 
 x-hypercache-base: &hypercache-base
   build:
@@ -43,10 +23,8 @@ x-hypercache-base: &hypercache-base
     HYPERCACHE_MGMT_ADDR: ":8081"
     HYPERCACHE_REPLICATION: "3"
     HYPERCACHE_CAPACITY: "100000"
-    # Hybrid coexistence: a static dev token AND OIDC. The cache's
-    # resolve chain matches the static token first; unmatched
-    # bearers fall through to the OIDC verifier. Both paths
-    # produce the same Identity shape downstream.
+    # A static token and OIDC side by side: the cache tries the static
+    # token first and then verifies the bearer as an OIDC token.
     HYPERCACHE_AUTH_TOKEN: "dev-token"
     HYPERCACHE_OIDC_ISSUER: "http://keycloak:8080/realms/hypercache"
     HYPERCACHE_OIDC_AUDIENCE: "hypercache-monitor"
@@ -69,18 +47,15 @@ services:
     image: quay.io/keycloak/keycloak:26.1
     container_name: hypercache-keycloak
     hostname: keycloak
-    # `start-dev` is the documented dev command (no DB, in-memory H2).
-    # `--import-realm` reads every JSON in /opt/keycloak/data/import
-    # at boot. Production deployments should switch to
-    # `start --optimized` with a real database and TLS.
+    # Development mode. `--import-realm` loads the JSON files under
+    # /opt/keycloak/data/import at start.
     command: ["start-dev", "--import-realm"]
     environment:
       KC_BOOTSTRAP_ADMIN_USERNAME: admin
       KC_BOOTSTRAP_ADMIN_PASSWORD: admin
-      # Pin the issuer URL so it matches both the browser-visible
-      # /etc/hosts mapping and the docker-DNS-visible service name
-      # — same string from both sides, which is what `iss` claim
-      # validation requires.
+      # One issuer URL for the browser (through /etc/hosts) and for the
+      # containers (through Docker's DNS): the cache compares the `iss`
+      # claim with it exactly.
       KC_HOSTNAME: http://keycloak:8080
       KC_HOSTNAME_BACKCHANNEL_DYNAMIC: "false"
       KC_HEALTH_ENABLED: "true"
@@ -90,9 +65,8 @@ services:
     ports:
       - "8080:8080"
     healthcheck:
-      # /health/ready on Keycloak's management interface. Shell-only
-      # probe — the keycloak image doesn't ship curl/wget. The TCP
-      # block reads /health/ready and greps for the UP status.
+      # Reads /health/ready on the management port with bash alone: the
+      # image has neither curl nor wget.
       test:
         - "CMD-SHELL"
         - "exec 3<>/dev/tcp/127.0.0.1/9000 && echo -e 'GET /health/ready HTTP/1.0\\r\\n\\r\\n' >&3 && cat <&3 | grep -q '\"status\": \"UP\"'"
@@ -169,24 +143,17 @@ services:
       HYPERCACHE_SEEDS: "node-1@hypercache-1:7946,node-2@hypercache-2:7946,node-3@hypercache-3:7946,node-4@hypercache-4:7946"
 
   monitor:
-    # Pre-built by `make start-oidc` (or `docker build -t
-    # hypercache-monitor:oidc-example .` from the monitor root).
-    # We can't use `build:` here either — Compose's bake mode
-    # resolves `context: ../..` against the project directory in
-    # ways that surface as silent path bugs. Pre-building the
-    # monitor image keeps the failure surfaces visible.
+    # Built beforehand by `make start-oidc`, with `docker build -t
+    # hypercache-monitor:oidc-example .` from the root of the repository.
     image: hypercache-monitor:oidc-example
     container_name: hypercache-monitor
     hostname: monitor
     restart: unless-stopped
     environment:
       HYPERCACHE_MONITOR_CLUSTERS: /app/clusters.yaml
-      # iron-session secret. 32-char min. Dev-only value baked
-      # in; rotate before deploying anything derived from this
-      # example.
+      # At least 32 characters. For this example only.
       IRON_SESSION_SECRET: hypercache-monitor-dev-iron-session-secret-32+
-      # OIDC config — same issuer string as the cache nodes use,
-      # so the IdP-issued JWT verifies identically on both sides.
+      # The same issuer as on the cache nodes.
       AUTH_OIDC_ISSUER: http://keycloak:8080/realms/hypercache
       AUTH_OIDC_CLIENT_ID: hypercache-monitor
       AUTH_OIDC_CLIENT_SECRET: hypercache-monitor-dev-secret
@@ -194,7 +161,6 @@ services:
       AUTH_OIDC_SCOPES: openid profile email
       AUTH_SECRET: hypercache-monitor-dev-auth-secret-32-chars-+
       AUTH_URL: http://localhost:3000
-      HYPERCACHE_MONITOR_ENABLE_ADMIN_OPS: "true"
       NODE_ENV: production
     volumes:
       - ./clusters.yaml:/app/clusters.yaml:ro

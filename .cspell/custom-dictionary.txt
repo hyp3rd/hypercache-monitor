@@ -11,9 +11,11 @@ Fanout
 FOUC
 GHSA
 govulncheck
+hexdump
 hrefs
 httpauth
 hypercache
+Hyperlegible
 incompat
 invokable
 laggier
@@ -24,6 +26,7 @@ Merkle
 Mgmt
 misrouted
 neighbouring
+networkidle
 nextauth
 nums
 nvmrc
