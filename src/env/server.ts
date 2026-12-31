@@ -157,9 +157,18 @@ function loadEnv(): z.infer<typeof schema> {
     // Names every failing variable but never its value, which may be a
     // secret.
     const issues = parsed.error.issues
-      .map((i) => `  - ${i.path.join(".")}: ${i.message}`)
+      .map((i) => {
+        const name = i.path.join(".");
+        return process.env[name] === undefined
+          ? `  - ${name} is not set`
+          : `  - ${name}: ${i.message}`;
+      })
       .join("\n");
-    throw new Error(`Invalid environment for hypercache-monitor:\n${issues}`);
+    throw new Error(
+      `Invalid environment for hypercache-monitor:\n${issues}\n` +
+        "Set these in the environment or in .env.local. For local development, " +
+        "`make dev` writes an .env.local when there is none.",
+    );
   }
   return parsed.data;
 }

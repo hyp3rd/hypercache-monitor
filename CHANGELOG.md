@@ -52,6 +52,9 @@ version is the one in `package.json`.
 
 ### Changed
 
+- `make dev` writes an `.env.local` for the local cluster when there is
+  none, so it starts without any setup. A missing variable is reported as
+  "not set", with where to set it.
 - The interface is redesigned throughout. Typefaces are Atkinson
   Hyperlegible Next and Atkinson Hyperlegible Mono.
 - Screens were renamed, and the old addresses redirect: `/topology` to `/`,

@@ -30,6 +30,20 @@ describe("env/server runtime mode", () => {
     );
   });
 
+  it("says which variable is not set and where to set it", async () => {
+    vi.stubEnv("NEXT_PHASE", "");
+    vi.stubEnv("IRON_SESSION_SECRET", undefined);
+
+    const failure = await import("./server").then(
+      () => null,
+      (err: Error) => err.message,
+    );
+    expect(failure).toContain("IRON_SESSION_SECRET is not set");
+    expect(failure).not.toContain("received undefined");
+    expect(failure).toContain(".env.local");
+    expect(failure).toContain("make dev");
+  });
+
   it("throws when IRON_SESSION_SECRET is too short (zod min(32))", async () => {
     vi.stubEnv("NEXT_PHASE", "");
     vi.stubEnv("HYPERCACHE_API_URL", "http://cache:8080");

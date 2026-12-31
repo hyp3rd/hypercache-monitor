@@ -17,8 +17,18 @@ help: ## Print available targets and their descriptions.
 # Development. The build needs no environment variables: they are
 # validated when the server starts, not during `next build`.
 
-dev: ## Run the dev server (next dev) on :3000.
+dev: .env.local ## Run the dev server (next dev) on :3000.
 	$(NPM) run dev
+
+# Written once, for the cluster `make start-dev-scaled` starts, with a
+# session secret of its own. An existing file is left alone, and variables
+# set in the shell win over it.
+.env.local:
+	@secret="$$(openssl rand -base64 48)" && umask 077 && printf '%s\n' \
+		"HYPERCACHE_API_URL=http://localhost:8081" \
+		"HYPERCACHE_MGMT_URL=http://localhost:9081" \
+		"IRON_SESSION_SECRET=$$secret" > $@
+	@echo "wrote $@ for the local cluster (make start-dev-scaled, token: dev-token)"
 
 build: ## Production build (next build, standalone output).
 	$(NPM) run build

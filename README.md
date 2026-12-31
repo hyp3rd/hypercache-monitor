@@ -55,13 +55,13 @@ local five-node cluster, clone the cache repository next to this one and run
 
 ```bash
 npm ci
-
-export HYPERCACHE_API_URL=http://localhost:8081    # a node's client API
-export HYPERCACHE_MGMT_URL=http://localhost:9081   # the same node's management API
-export IRON_SESSION_SECRET="$(openssl rand -base64 48)"
-
-make dev    # http://localhost:3000
+make start-dev-scaled    # or use a cluster you already have
+make dev                 # http://localhost:3000
 ```
+
+The first `make dev` writes a git-ignored `.env.local` that points at the
+local cluster and holds a generated session secret. Edit it to use another
+cluster; variables set in the shell win over it.
 
 Sign in with a bearer token of the cluster (`dev-token` for the local
 cluster above).
